@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Version 2.0.x on Fedora 44 and Nobara systems based on Fedora 44 is currently
-supported.
+Version 3.0.x on Linux (with Fedora 44 and Fedora 44-based Nobara desktop
+packages) is currently supported.
 
 | Version | Platform | Supported |
 | ------- | -------- | --------- |
-| 2.0.x | Fedora 44 and Fedora 44-based Nobara | Yes |
+| 3.0.x | Linux (Fedora 44 and Nobara desktop RPM) | Yes |
 | Other versions or platforms | Any | No |
 
 ## Reporting a Vulnerability
@@ -40,13 +40,13 @@ Process command arguments can contain sensitive values. Use `--privacy-mode` to
 replace them with process names. SQLite logging is bounded to 100,000 rows by
 default; `--log-retention` can lower or raise that cap within its documented
 range. SQLite database files are created or tightened to mode `0600`, new
-parent directories use mode `0700`, and SQLite rollback/sidecar files should
-be protected with the same directory permissions.
+parent directories use mode `0700`, symlinks along the path are rejected, and
+`PRAGMA secure_delete=ON` is enabled.
 
 Process termination is local-only, limited to verified same-user snapshots,
-and uses pidfds when the running Python/Linux build provides both pidfd APIs.
-It is refused when `HOST_PROC` points outside the current PID namespace or
-when those APIs are unavailable; there is no unsafe `os.kill` fallback.
+and uses Linux `pidfd_open` and `pidfd_send_signal` syscalls after re-verifying
+process identity. It is refused when `HOST_PROC` points outside the current PID
+namespace, and there is no unsafe `kill(2)` fallback.
 
 ### 2. Container Scope
 The supplied Compose service runs as an unprivileged user with a read-only
@@ -56,5 +56,6 @@ No elevated permissions are needed for that supported configuration.
 
 ### 3. File Descriptor Exhaustion
 Each Server-Sent Events (SSE) client holds an HTTP connection open. The daemon
-limits active streams to 32 by default and is intended for a small number of
-local dashboard clients, not as an internet-facing multi-user metrics service.
+limits active streams to 32 by default and enforces socket timeouts and bounded
+request headers. It is intended for a small number of local dashboard clients,
+not as an internet-facing multi-user metrics service.

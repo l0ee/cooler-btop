@@ -1,13 +1,7 @@
-__pycache__/
-*.pyc
-.venv*/
-.pytest_cache/
-.coverage
+target/
+vendor/
 dist/
 build/
-*.egg-info/
-continuous_runner.log
-continuous_runner.sh
 .git/
 .github/
 docs/

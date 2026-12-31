@@ -1,12 +1,12 @@
-.TH COOLER-BTOP 1 "2026-09-13" "cooler-btop 2.0.0" "User Commands"
+.TH COOLER-BTOP 1 "2026-12-31" "cooler-btop 3.0.0" "User Commands"
 .SH NAME
-cooler-btop \- monitor Linux system resources in a terminal
+cooler-btop \- fast, low-overhead Linux system monitor in a terminal
 .SH SYNOPSIS
 .B cooler-btop
 .RI [ options ]
 .SH DESCRIPTION
 .B cooler-btop
-shows CPU, memory, storage, network, GPU, IPv4 TCP listening-port, and process telemetry in a Textual terminal interface.
+is a native Rust system monitor showing CPU, memory, storage, network, GPU, IPv4 TCP listening-port, and process telemetry in a Ratatui terminal interface.
 The web server is started only when
 .B \-\-daemon
 or
@@ -41,7 +41,7 @@ when the bind address is not loopback.
 Read the Bearer token from a regular file that is owner-readable only (mode
 0600). This avoids exposing the token in process listings and shell history.
 .TP
-.BR \-\-privacy-mode
+.BR \-\-privacy-mode , " " \-\-mask-process-args
 Replace process command arguments with process names in daemon API data.
 .TP
 .BR \-\-interval " " SECONDS

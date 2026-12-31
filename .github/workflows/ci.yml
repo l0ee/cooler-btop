@@ -14,67 +14,33 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  python-package:
+  rust-build-and-test:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: [ "3.9", "3.14" ]
 
     steps:
     - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         persist-credentials: false
 
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-      with:
-        python-version: ${{ matrix.python-version }}
-
-    - name: Install package and test dependencies
+    - name: Show Rust toolchain
       run: |
-        python -m pip install -r requirements.lock
-        python -m pip install '.[test]' 'setuptools>=61' wheel
+        rustc --version
+        cargo --version
 
-    - name: Verify dependency resolution
-      run: python -m pip check
+    - name: Check formatting and lints
+      run: make lint
 
-    - name: Read project version
-      id: project_version
-      run: echo "version=$(python -c 'import importlib.metadata; print(importlib.metadata.version("cooler-btop"))')" >> "$GITHUB_OUTPUT"
+    - name: Run unit and integration tests
+      run: make test
 
-    - name: Run unit tests
-      run: make test PYTHON=python VERSION="${{ steps.project_version.outputs.version }}"
+    - name: Build release binary
+      run: make release-bin
 
-    - name: Run coverage gate
-      if: matrix.python-version == '3.14'
-      run: make coverage PYTHON=python
-
-    - name: Run daemon stress smoke
-      if: matrix.python-version == '3.14'
-      env:
-        COOLER_BTOP_STRESS_DURATION: "5"
-      run: python stress_test.py
-
-    - name: Build wheel and source distribution
-      run: make distributions PYTHON=python VERSION="${{ steps.project_version.outputs.version }}"
-
-    - name: Check reproducible distributions
-      if: matrix.python-version == '3.14'
-      run: make reproducibility-check PYTHON=python
-
-    - name: Inspect distribution artifacts
+    - name: Smoke test release binary and daemon
       run: |
-        version="${{ steps.project_version.outputs.version }}"
-        test -f "dist/cooler_btop-${version}-py3-none-any.whl"
-        test -f "dist/cooler_btop-${version}.tar.gz"
-
-    - name: Smoke test installed wheel outside source
-      run: |
-        version="${{ steps.project_version.outputs.version }}"
-        wheel=$(realpath "dist/cooler_btop-${version}-py3-none-any.whl")
-        lock=$(realpath requirements.lock)
+        bin=$(realpath target/release/cooler-btop)
+        "$bin" --version
         smoke_dir=$(mktemp -d)
         cleanup() {
           if [ -n "${daemon_pid:-}" ] && kill -0 "$daemon_pid" 2>/dev/null; then
@@ -84,30 +50,20 @@ jobs:
           rm -rf -- "$smoke_dir"
         }
         trap cleanup EXIT
-        python -m venv "$smoke_dir/venv"
         cd "$smoke_dir"
-        "$smoke_dir/venv/bin/python" -m pip install -r "$lock"
-        "$smoke_dir/venv/bin/python" -m pip install --no-deps "$wheel"
-        "$smoke_dir/venv/bin/cooler-btop" --version
-        port=$("$smoke_dir/venv/bin/python" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
-        "$smoke_dir/venv/bin/cooler-btop" --daemon --port "$port" --interval 0.2 >daemon.log 2>&1 &
+        port=0
+        for candidate in $(shuf -i 20000-60000 -n 20); do
+          if ! ss -ltn | awk '{print $4}' | grep -Eq "[:.]${candidate}$"; then
+            port="$candidate"
+            break
+          fi
+        done
+        test "$port" -ne 0
+        "$bin" --daemon --port "$port" --interval 0.2 >daemon.log 2>&1 &
         daemon_pid=$!
         ready=0
         for ((attempt = 1; attempt <= 50; attempt++)); do
-          if "$smoke_dir/venv/bin/python" - "$port" <<'PY'
-        import json
-        import sys
-        import urllib.request
-
-        port = sys.argv[1]
-        with urllib.request.urlopen(
-            f"http://127.0.0.1:{port}/api/metrics", timeout=1
-        ) as response:
-            assert response.status == 200
-            payload = json.load(response)
-        assert "cpu" in payload and "mem" in payload and "sys" in payload
-        PY
-          then
+          if "$bin" --status --host 127.0.0.1 --port "$port"; then
             ready=1
             break
           fi
@@ -128,29 +84,25 @@ jobs:
       run: |
         dnf --assumeyes --setopt=install_weak_deps=False install \
           appstream \
+          cargo \
           cpio \
           desktop-file-utils \
+          gcc \
           git \
           make \
-          pyproject-rpm-macros \
-          python3-devel \
-          python3-pip \
-          python3-psutil \
-          python3-pyyaml \
-          python3-requests \
-          python3-rich \
-          python3-setuptools \
-          python3-textual \
-          python3-wheel \
-          rpm-build
+          rpm-build \
+          rust
 
     - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         persist-credentials: false
 
-    - name: Read project version
-      id: project_version
-      run: echo "version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')" >> "$GITHUB_OUTPUT"
+    - name: Read project metadata
+      id: meta
+      run: |
+        version=$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"[:space:]]*\)".*/\1/p' Cargo.toml | sed -n '1p')
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
 
     - name: Build and validate release artifacts
       run: make release
@@ -172,10 +124,9 @@ jobs:
       with:
         name: fedora-44-release-files
         path: |
-          dist/cooler-btop-${{ steps.project_version.outputs.version }}-1.fc44.noarch.rpm
-          dist/cooler-btop-${{ steps.project_version.outputs.version }}-1.fc44.src.rpm
-          dist/cooler_btop-${{ steps.project_version.outputs.version }}-py3-none-any.whl
-          dist/cooler_btop-${{ steps.project_version.outputs.version }}.tar.gz
+          dist/cooler-btop-${{ steps.meta.outputs.version }}-1.fc44.${{ steps.meta.outputs.arch }}.rpm
+          dist/cooler-btop-${{ steps.meta.outputs.version }}-1.fc44.src.rpm
+          dist/cooler-btop-${{ steps.meta.outputs.version }}.tar.gz
           dist/SHA256SUMS
         if-no-files-found: error
         retention-days: 7

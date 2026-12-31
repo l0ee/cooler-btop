@@ -15,7 +15,7 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import os, urllib.request; request = urllib.request.Request('http://127.0.0.1:8080/api/metrics', headers={'Authorization': 'Bearer ' + os.environ['COOLER_BTOP_AUTH_TOKEN']}); urllib.request.urlopen(request, timeout=5).read(1)"]
+      test: ["CMD", "/usr/local/bin/cooler-btop", "--status", "--host", "127.0.0.1", "--port", "8080"]
       interval: 30s
       timeout: 6s
       retries: 3

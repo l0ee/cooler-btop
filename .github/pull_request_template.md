@@ -6,8 +6,9 @@
 
 <!-- Include exact commands and relevant output. -->
 
+- [ ] `make lint`
 - [ ] `make test`
-- [ ] `make distributions` and `make wheel-smoke` (when packaging is affected)
+- [ ] `make release-bin`
 - [ ] `git diff --check`
 
 ## Review checklist

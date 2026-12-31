@@ -51,7 +51,14 @@ jobs:
         }
         trap cleanup EXIT
         cd "$smoke_dir"
-        port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+        port=0
+        for candidate in $(shuf -i 20000-60000 -n 20); do
+          if ! ss -ltn | awk '{print $4}' | grep -Eq "[:.]${candidate}$"; then
+            port="$candidate"
+            break
+          fi
+        done
+        test "$port" -ne 0
         "$bin" --daemon --port "$port" --interval 0.2 >daemon.log 2>&1 &
         daemon_pid=$!
         ready=0

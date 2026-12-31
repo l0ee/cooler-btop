@@ -1,20 +1,50 @@
-//! Shared formatting helpers and Cooler color palette.
+//! Shared formatting helpers, Obsidian Telemetry palette, and thermal gauge builders.
 
-use ratatui::style::Color;
+use ratatui::style::{Color, Style};
+use ratatui::text::Span;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const BG: Color = Color::Rgb(0x0b, 0x10, 0x14);
-pub const SURFACE: Color = Color::Rgb(0x12, 0x1a, 0x20);
-pub const PANEL: Color = Color::Rgb(0x1a, 0x25, 0x2b);
-pub const EDGE: Color = Color::Rgb(0x29, 0x36, 0x3d);
-pub const TEXT: Color = Color::Rgb(0xe8, 0xef, 0xec);
-pub const MUTED: Color = Color::Rgb(0x8a, 0x9b, 0x9f);
-pub const MINT: Color = Color::Rgb(0xa3, 0xe6, 0xba);
-pub const AMBER: Color = Color::Rgb(0xef, 0xb0, 0x78);
-pub const CYAN: Color = Color::Rgb(0x82, 0xc9, 0xd7);
-pub const ROSE: Color = Color::Rgb(0xde, 0x93, 0x8a);
-pub const CURSOR_BG: Color = Color::Rgb(0x29, 0x3e, 0x35);
-pub const ODD_ROW_BG: Color = Color::Rgb(0x15, 0x1f, 0x25);
+// Obsidian Telemetry Instrument palette
+pub const BG: Color = Color::Rgb(0x09, 0x0d, 0x14);
+pub const SURFACE: Color = Color::Rgb(0x0f, 0x16, 0x21);
+pub const PANEL: Color = Color::Rgb(0x16, 0x20, 0x30);
+pub const EDGE: Color = Color::Rgb(0x23, 0x32, 0x47);
+pub const TRACK: Color = Color::Rgb(0x26, 0x34, 0x4a);
+pub const TEXT: Color = Color::Rgb(0xe6, 0xed, 0xf7);
+pub const MUTED: Color = Color::Rgb(0x7d, 0x90, 0xaa);
+pub const MINT: Color = Color::Rgb(0x34, 0xd3, 0x99);
+pub const CYAN: Color = Color::Rgb(0x38, 0xbd, 0xf8);
+pub const AMBER: Color = Color::Rgb(0xfb, 0xbf, 0x24);
+pub const ROSE: Color = Color::Rgb(0xfb, 0x71, 0x85);
+pub const VIOLET: Color = Color::Rgb(0xa7, 0x8b, 0xfa);
+pub const CURSOR_BG: Color = Color::Rgb(0x19, 0x32, 0x49);
+pub const ODD_ROW_BG: Color = Color::Rgb(0x12, 0x1b, 0x28);
+
+/// Map a 0..=100 utilization percentage to the thermal signal ramp.
+pub fn thermal_color(percent: f64) -> Color {
+    let p = if percent.is_finite() { percent } else { 0.0 };
+    if p >= 80.0 {
+        ROSE
+    } else if p >= 50.0 {
+        AMBER
+    } else if p >= 20.0 {
+        CYAN
+    } else {
+        MINT
+    }
+}
+
+/// Map a 0..=100 percentage to a single-cell vertical sparkbar glyph.
+pub fn spark_char(percent: f64) -> char {
+    const SPARKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let p = if percent.is_finite() {
+        percent.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let idx = ((p / 100.0) * 7.0).round() as usize;
+    SPARKS[idx.min(7)]
+}
 
 pub fn format_bytes(value: f64) -> String {
     if !value.is_finite() {
@@ -54,6 +84,87 @@ pub fn make_bar(percent: f64, width: usize) -> String {
         }
     }
     out
+}
+
+/// Build a sleek gauge with thermal-colored fill and dimmed `░` remaining track.
+pub fn make_gauge_spans(percent: f64, width: usize, active_color: Color) -> Vec<Span<'static>> {
+    const BLOCKS: [char; 9] = ['░', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
+    if width == 0 {
+        return Vec::new();
+    }
+    let pct = if percent.is_finite() {
+        percent.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let filled = (pct / 100.0) * (width as f64);
+    let full = (filled as usize).min(width);
+    let mut spans = Vec::with_capacity(3);
+    if full > 0 {
+        spans.push(Span::styled(
+            "█".repeat(full),
+            Style::default().fg(active_color),
+        ));
+    }
+    if full < width {
+        let partial = (((filled - full as f64) * 8.0) as usize).min(7);
+        if partial > 0 {
+            spans.push(Span::styled(
+                BLOCKS[partial].to_string(),
+                Style::default().fg(active_color),
+            ));
+            let rem = width - full - 1;
+            if rem > 0 {
+                spans.push(Span::styled("░".repeat(rem), Style::default().fg(TRACK)));
+            }
+        } else {
+            let rem = width - full;
+            spans.push(Span::styled("░".repeat(rem), Style::default().fg(TRACK)));
+        }
+    }
+    spans
+}
+
+/// Build a stacked RAM composition bar: Active Used (cyan) + Buffers/Cache (violet) + Free track.
+pub fn make_stacked_mem_spans(
+    used_bytes: u64,
+    buffers_cache_bytes: u64,
+    total_bytes: u64,
+    width: usize,
+) -> Vec<Span<'static>> {
+    if width == 0 || total_bytes == 0 {
+        return vec![Span::styled("░".repeat(width), Style::default().fg(TRACK))];
+    }
+    let used_cells = (((used_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)) * width as f64)
+        .round() as usize;
+    let used_cells = used_cells.min(width);
+    let max_cache = width.saturating_sub(used_cells);
+    let cache_cells = (((buffers_cache_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0))
+        * width as f64)
+        .round() as usize;
+    let cache_cells = cache_cells.min(max_cache);
+    let free_cells = width.saturating_sub(used_cells + cache_cells);
+
+    let mut spans = Vec::with_capacity(3);
+    if used_cells > 0 {
+        spans.push(Span::styled(
+            "█".repeat(used_cells),
+            Style::default().fg(CYAN),
+        ));
+    }
+    if cache_cells > 0 {
+        spans.push(Span::styled(
+            "▓".repeat(cache_cells),
+            Style::default().fg(VIOLET),
+        ));
+    }
+    if free_cells > 0 {
+        spans.push(Span::styled(
+            "░".repeat(free_cells),
+            Style::default().fg(TRACK),
+        ));
+    }
+    spans
 }
 
 pub fn display_opt_f64(value: Option<f64>, suffix: &str) -> String {
@@ -124,5 +235,9 @@ mod tests {
         assert_eq!(make_bar(0.0, 4), "    ");
         assert_eq!(make_bar(100.0, 4), "████");
         assert_eq!(make_bar(50.0, 4).chars().count(), 4);
+        assert_eq!(spark_char(0.0), '▁');
+        assert_eq!(spark_char(100.0), '█');
+        assert_eq!(thermal_color(10.0), MINT);
+        assert_eq!(thermal_color(90.0), ROSE);
     }
 }

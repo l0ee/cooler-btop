@@ -158,7 +158,9 @@ fn daemon_auth_cookies_gzip_sse_and_privacy_mode() {
     assert!(hdrs.contains(
         "Set-Cookie: cooler_btop_token=top-secret-42; Path=/; HttpOnly; SameSite=Strict"
     ));
-    assert!(String::from_utf8_lossy(&body).contains("COOLER BTOP"));
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("cooler-btop"));
+    assert!(html.contains("/api/metrics/stream"));
 
     // 4. Cookie authenticates /api/metrics + gzip works + privacy_mode masks cmdlines
     let (st, hdrs, body) = http_request(

@@ -4,13 +4,13 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <name>Cooler btop</name>
-  <summary>Monitor Linux resources from a terminal</summary>
+  <summary>Fast, low-overhead Linux resource monitor for the terminal</summary>
   <developer id="io.github.l0ee">
     <name>l0ee</name>
   </developer>
   <description>
-    <p>Cooler btop displays CPU, memory, storage, network, GPU, and process telemetry in a responsive terminal interface.</p>
-    <p>It can also serve a local web dashboard when explicitly started in daemon mode.</p>
+    <p>Cooler btop is a native Rust system monitor displaying CPU, memory, storage, network, GPU, and process telemetry in a responsive terminal interface.</p>
+    <p>It can also serve a local read-only web dashboard when explicitly started in daemon mode.</p>
   </description>
   <launchable type="desktop-id">io.github.l0ee.cooler_btop.desktop</launchable>
   <icon type="stock">io.github.l0ee.cooler_btop</icon>
@@ -25,6 +25,7 @@
     <category>Monitor</category>
   </categories>
   <releases>
+    <release version="3.0.0" date="2026-12-31"/>
     <release version="2.0.0" date="2026-09-13"/>
   </releases>
   <content_rating type="oars-1.1"/>

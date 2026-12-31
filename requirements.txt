@@ -1,4 +1,0 @@
-textual>=4.0,<9
-rich>=13,<15
-psutil>=5.9.0
-requests>=2.31,<3

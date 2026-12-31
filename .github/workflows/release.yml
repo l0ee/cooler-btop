@@ -19,27 +19,21 @@ jobs:
       artifact-metadata: write
     outputs:
       version: ${{ steps.project_version.outputs.version }}
+      arch: ${{ steps.project_version.outputs.arch }}
 
     steps:
     - name: Install Fedora build dependencies
       run: |
         dnf --assumeyes --setopt=install_weak_deps=False install \
           appstream \
+          cargo \
           cpio \
           desktop-file-utils \
+          gcc \
           git \
           make \
-          pyproject-rpm-macros \
-          python3-devel \
-          python3-pip \
-          python3-psutil \
-          python3-pyyaml \
-          python3-requests \
-          python3-rich \
-          python3-setuptools \
-          python3-textual \
-          python3-wheel \
-          rpm-build
+          rpm-build \
+          rust
 
     - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
@@ -49,8 +43,10 @@ jobs:
     - name: Require tag to match project version
       id: project_version
       run: |
-        expected_tag="v$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
-        echo "version=${expected_tag#v}" >> "$GITHUB_OUTPUT"
+        version=$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"[:space:]]*\)".*/\1/p' Cargo.toml | sed -n '1p')
+        expected_tag="v${version}"
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+        echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
         test "$GITHUB_REF_NAME" = "$expected_tag"
         test "${GITHUB_REF_PROTECTED:-false}" = true
         test "$(git for-each-ref --format='%(objecttype)' "refs/tags/$GITHUB_REF_NAME")" = tag
@@ -82,10 +78,9 @@ jobs:
       with:
         name: release-files
         path: |
-          dist/cooler-btop-${{ steps.project_version.outputs.version }}-1.fc44.noarch.rpm
+          dist/cooler-btop-${{ steps.project_version.outputs.version }}-1.fc44.${{ steps.project_version.outputs.arch }}.rpm
           dist/cooler-btop-${{ steps.project_version.outputs.version }}-1.fc44.src.rpm
-          dist/cooler_btop-${{ steps.project_version.outputs.version }}-py3-none-any.whl
-          dist/cooler_btop-${{ steps.project_version.outputs.version }}.tar.gz
+          dist/cooler-btop-${{ steps.project_version.outputs.version }}.tar.gz
           dist/SHA256SUMS
         if-no-files-found: error
 
@@ -107,7 +102,7 @@ jobs:
 
     - name: Verify downloaded artifacts
       run: |
-        test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 5
+        test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 4
         cd dist
         sha256sum --check SHA256SUMS
 
@@ -117,9 +112,8 @@ jobs:
         GH_TOKEN: ${{ github.token }}
       run: >-
         gh release create "$GITHUB_REF_NAME"
-        dist/cooler-btop-${{ needs.build.outputs.version }}-1.fc44.noarch.rpm
+        dist/cooler-btop-${{ needs.build.outputs.version }}-1.fc44.${{ needs.build.outputs.arch }}.rpm
         dist/cooler-btop-${{ needs.build.outputs.version }}-1.fc44.src.rpm
-        dist/cooler_btop-${{ needs.build.outputs.version }}-py3-none-any.whl
-        dist/cooler_btop-${{ needs.build.outputs.version }}.tar.gz
+        dist/cooler-btop-${{ needs.build.outputs.version }}.tar.gz
         dist/SHA256SUMS
         --verify-tag --generate-notes

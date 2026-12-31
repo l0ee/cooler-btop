@@ -1,34 +1,27 @@
 #!/usr/bin/env bash
-set -eu
+set -euo pipefail
 
-ROOT_DIR=$(CDPATH=; cd -- "$(dirname -- "$0")" && pwd)
+ROOT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 DIST_DIR="$ROOT_DIR/dist"
-VERSION=$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"[:space:]]*\)".*/\1/p' "$ROOT_DIR/pyproject.toml" | sed -n '1p')
 
-if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
-    SOURCE_DATE_EPOCH=$(git -C "$ROOT_DIR" log -1 --format=%ct 2>/dev/null || printf '0')
-    export SOURCE_DATE_EPOCH
-fi
-
-if [ -z "$VERSION" ]; then
-    printf '%s\n' 'Could not determine project version from pyproject.toml.' >&2
+if ! command -v cargo >/dev/null 2>&1; then
+    printf '%s\n' 'cargo is not installed. Install the Rust toolchain first.' >&2
     exit 1
 fi
 
 mkdir -p "$DIST_DIR"
-python3 -m pip wheel \
-  --no-deps \
-	--wheel-dir "$DIST_DIR" \
-	"$ROOT_DIR"
+cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --bin cooler-btop
 
-wheel_path="$DIST_DIR/cooler_btop-${VERSION}-py3-none-any.whl"
-if [ ! -f "$wheel_path" ]; then
-    printf 'Expected wheel was not built: %s\n' "$wheel_path" >&2
+binary_path="$ROOT_DIR/target/release/cooler-btop"
+if [ ! -x "$binary_path" ]; then
+    printf 'Expected binary was not built: %s\n' "$binary_path" >&2
     exit 1
 fi
 
+install -Dm 0755 "$binary_path" "$DIST_DIR/cooler-btop"
+
 printf '%s\n' \
-	"Built a local wheel in $DIST_DIR." \
-	"No package or daemon service was installed." \
-	"To install for only your user, run:" \
-	"  python3 -m pip install --user $(printf '%q' "$wheel_path")"
+    "Built native release binary in $DIST_DIR/cooler-btop." \
+    "No package or daemon service was installed." \
+    "To install for only your user, run:" \
+    "  install -Dm 0755 $(printf '%q' "$DIST_DIR/cooler-btop") \"\$HOME/.local/bin/cooler-btop\""

@@ -23,28 +23,14 @@ jobs:
       with:
         persist-credentials: false
 
-    - name: Set up Python 3.14
-      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-      with:
-        python-version: "3.14"
+    - name: Run Rust formatting and Clippy lints
+      run: make lint
 
-    - name: Install package and security tools
-      run: |
-        python -m pip install --disable-pip-version-check --no-cache-dir -r requirements.lock
-        python -m pip install --disable-pip-version-check --no-cache-dir '.[test]'
-        python -m pip install --disable-pip-version-check --no-cache-dir \
-          'bandit==1.9.4' 'pip-audit==2.10.1' 'yamllint==1.38.0'
+    - name: Run daemon security and SQLite hardening tests
+      run: cargo test --locked --test server_tests
 
-    - name: Verify dependency resolution
-      run: python -m pip check
-
-    - name: Run Bandit
-      run: python -m bandit -q -r cooler_btop
-
-    - name: Run pip-audit
-      run: |
-        pip-audit -r requirements.lock
-        pip-audit
+    - name: Install yamllint
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends yamllint
 
     - name: Validate YAML
       run: yamllint -d relaxed .github/workflows/*.yml docker-compose.yml
@@ -64,6 +50,3 @@ jobs:
           "$actionlint_tmp/actionlint.tgz" | sha256sum --check
         tar -xzf "$actionlint_tmp/actionlint.tgz" -C "$actionlint_tmp"
         "$actionlint_tmp/actionlint" .github/workflows/*.yml
-
-    - name: Validate web JavaScript and security tests
-      run: python -m unittest -v test_web test_server.TestServerSecurityHelpers

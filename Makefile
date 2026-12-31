@@ -1,3 +1,4 @@
+SHELL := /usr/bin/env bash
 .PHONY: all build release-bin test lint benchmark run daemon source-dist rpm-source rpm-binary rpm-check checksums release docker-build docker-run install
 
 CARGO ?= cargo

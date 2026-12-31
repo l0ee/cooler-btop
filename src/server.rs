@@ -8,20 +8,21 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::db::{reject_symlink_components, DbLogger, DEFAULT_LOG_RETENTION_ROWS};
+use crate::db::{open_anchored_parent_dir, DbLogger, DEFAULT_LOG_RETENTION_ROWS};
 use crate::redaction::redact_log_text;
 use crate::telemetry::DataCollector;
 
 pub const MIN_INTERVAL: f64 = 0.05;
 pub const MAX_INTERVAL: f64 = 3600.0;
 pub const DEFAULT_MAX_STREAM_CLIENTS: usize = 32;
+pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
 pub const DEFAULT_STALE_MULTIPLIER: f64 = 3.0;
 pub const MIN_STALE_SNAPSHOT_AGE: f64 = 1.0;
 pub const MAX_AUTH_TOKEN_LENGTH: usize = 4096;
@@ -31,6 +32,7 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_REQUEST_LINE_BYTES: usize = 8192;
 const MAX_HEADER_LINES: usize = 64;
+const MAX_TOTAL_HEADER_BYTES: usize = 32 * 1024;
 
 const INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
 
@@ -73,36 +75,48 @@ pub fn auth_token_matches(provided: Option<&str>, expected: Option<&str>) -> boo
     diff == 0
 }
 
-/// Read a UTF-8 auth token from a private, regular file (mode 0600, no symlinks).
+/// Read a UTF-8 auth token from a private, regular file (mode 0600, owned by current user,
+/// opened via anchored `openat` with `O_NOFOLLOW` to prevent symlink/TOCTOU attacks).
 pub fn read_auth_token_file(path: &Path) -> Result<String, String> {
     let abs = crate::db::absolutize(path)?;
-    if let Some(parent) = abs.parent() {
-        reject_symlink_components(parent)?;
-    }
-    let meta =
-        fs::symlink_metadata(&abs).map_err(|e| format!("could not read auth token file: {e}"))?;
-    if meta.file_type().is_symlink() {
-        return Err("auth token file must not be a symlink".to_string());
-    }
-
-    let c_path = CString::new(abs.as_os_str().as_bytes())
+    let parent = abs
+        .parent()
+        .ok_or_else(|| "auth token file has no parent directory".to_string())?;
+    let file_name_os = abs
+        .file_name()
+        .ok_or_else(|| "auth token file has no file name".to_string())?;
+    let file_name = CString::new(file_name_os.as_bytes())
         .map_err(|_| "auth token path contains NUL byte".to_string())?;
-    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW) };
+
+    let parent_fd = open_anchored_parent_dir(parent, false)?;
+    let fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            file_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
     if fd < 0 {
         let err = std::io::Error::last_os_error();
-        return Err(format!("could not read auth token file: {err}"));
+        return match err.raw_os_error() {
+            Some(libc::ELOOP) => Err("auth token file must not be a symlink".to_string()),
+            _ => Err(format!("could not read auth token file: {err}")),
+        };
     }
 
-    use std::os::unix::io::FromRawFd;
     let file = unsafe { fs::File::from_raw_fd(fd) };
 
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
         let err = std::io::Error::last_os_error();
         return Err(format!("could not read auth token file: {err}"));
     }
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err("auth token file must be a regular file".to_string());
+    }
+    let euid = unsafe { libc::geteuid() };
+    if st.st_uid != euid {
+        return Err("auth token file must be owned by the current user".to_string());
     }
     let mode = st.st_mode;
     if (mode & libc::S_IRUSR) == 0 || (mode & 0o077) != 0 {
@@ -235,6 +249,7 @@ pub struct ServerConfig {
     pub db_path: Option<String>,
     pub log_retention: usize,
     pub max_stream_clients: usize,
+    pub max_connections: usize,
     pub stale_after: Option<f64>,
     pub heartbeat_interval: Duration,
 }
@@ -250,6 +265,7 @@ impl Default for ServerConfig {
             db_path: None,
             log_retention: DEFAULT_LOG_RETENTION_ROWS,
             max_stream_clients: DEFAULT_MAX_STREAM_CLIENTS,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
             stale_after: None,
             heartbeat_interval: HEARTBEAT_INTERVAL,
         }
@@ -267,6 +283,8 @@ struct SharedState {
 struct ServerContext {
     state: Mutex<SharedState>,
     condvar: Condvar,
+    active_connections: AtomicUsize,
+    max_connections: usize,
     interval: f64,
     stale_after: Duration,
     heartbeat_interval: Duration,
@@ -286,6 +304,28 @@ impl ServerContext {
         }
     }
 
+    fn try_acquire_connection(&self) -> bool {
+        let mut cur = self.active_connections.load(Ordering::Relaxed);
+        loop {
+            if cur >= self.max_connections {
+                return false;
+            }
+            match self.active_connections.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release_connection(&self) {
+        self.active_connections.fetch_sub(1, Ordering::AcqRel);
+    }
+
     fn try_acquire_stream(&self) -> bool {
         let mut st = self.state.lock().unwrap();
         if st.stopped || st.stream_clients >= self.max_stream_clients {
@@ -298,7 +338,6 @@ impl ServerContext {
     fn release_stream(&self) {
         let mut st = self.state.lock().unwrap();
         st.stream_clients = st.stream_clients.saturating_sub(1);
-        self.condvar.notify_all();
     }
 }
 
@@ -315,6 +354,14 @@ impl RunningServer {
         self.local_addr
     }
 
+    /// Test helper: force the current snapshot timestamp into the past so staleness paths
+    /// can be exercised deterministically.
+    pub fn expire_snapshot_for_test(&self) {
+        let mut st = self.ctx.state.lock().unwrap();
+        st.snapshot_at = Instant::now().checked_sub(self.ctx.stale_after + Duration::from_secs(1));
+        self.ctx.condvar.notify_all();
+    }
+
     pub fn shutdown(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         {
@@ -322,7 +369,6 @@ impl RunningServer {
             st.stopped = true;
             self.ctx.condvar.notify_all();
         }
-        // Wake blocking accept loop if needed.
         let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(200));
         if let Some(h) = self.accept_thread.take() {
             let _ = h.join();
@@ -339,6 +385,34 @@ impl Drop for RunningServer {
     }
 }
 
+fn resolve_and_validate_bind_addrs(
+    host: &str,
+    port: u16,
+    has_auth_token: bool,
+) -> Result<Vec<SocketAddr>, String> {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.is_empty() {
+        return Err("bind host must not be empty".to_string());
+    }
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        (trimmed, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("failed to resolve bind host {host}: {e}"))?
+            .collect()
+    };
+    if addrs.is_empty() {
+        return Err(format!("bind host {host} resolved to no addresses"));
+    }
+    if !has_auth_token && !addrs.iter().all(|a| a.ip().is_loopback()) {
+        return Err("non-loopback daemon binds require --auth-token \
+             (or COOLER_BTOP_AUTH_TOKEN/COOLER_BTOP_AUTH_TOKEN_FILE)"
+            .to_string());
+    }
+    Ok(addrs)
+}
+
 pub fn start_server(
     config: ServerConfig,
     mut collector: DataCollector,
@@ -350,6 +424,9 @@ pub fn start_server(
 
     if config.max_stream_clients == 0 {
         return Err("max_stream_clients must be a positive integer".to_string());
+    }
+    if config.max_connections == 0 {
+        return Err("max_connections must be a positive integer".to_string());
     }
 
     let auth_token = match config.auth_token {
@@ -365,11 +442,9 @@ pub fn start_server(
         None => None,
     };
 
-    if !host_is_loopback(&config.host) && auth_token.is_none() {
-        return Err("non-loopback daemon binds require --auth-token \
-             (or COOLER_BTOP_AUTH_TOKEN/COOLER_BTOP_AUTH_TOKEN_FILE)"
-            .to_string());
-    }
+    // Resolve once, validate loopback against resolved addresses, and bind one of those exact addresses.
+    let resolved_addrs =
+        resolve_and_validate_bind_addrs(&config.host, config.port, auth_token.is_some())?;
 
     let stale_after_secs = config
         .stale_after
@@ -383,12 +458,16 @@ pub fn start_server(
         None => None,
     };
 
-    let bind_addr = format_host_port(&config.host, config.port);
-    let listener =
-        TcpListener::bind(&bind_addr).map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
+    let listener = TcpListener::bind(&resolved_addrs[..])
+        .map_err(|e| format!("failed to bind {}:{}: {e}", config.host, config.port))?;
     let local_addr = listener
         .local_addr()
         .map_err(|e| format!("failed to inspect local address: {e}"))?;
+    if auth_token.is_none() && !local_addr.ip().is_loopback() {
+        return Err("non-loopback daemon binds require --auth-token \
+             (or COOLER_BTOP_AUTH_TOKEN/COOLER_BTOP_AUTH_TOKEN_FILE)"
+            .to_string());
+    }
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("failed to configure listener: {e}"))?;
@@ -402,6 +481,8 @@ pub fn start_server(
             stopped: false,
         }),
         condvar: Condvar::new(),
+        active_connections: AtomicUsize::new(0),
+        max_connections: config.max_connections,
         interval,
         stale_after: Duration::from_secs_f64(stale_after_secs),
         heartbeat_interval: config.heartbeat_interval,
@@ -410,7 +491,7 @@ pub fn start_server(
     });
     let stop_flag = Arc::new(AtomicBool::new(false));
 
-    // Background sampler thread: single collector shared by all HTTP/SSE clients!
+    // Background sampler thread waiting on a monotonic deadline (never woken early by SSE disconnects).
     let sampler_ctx = Arc::clone(&ctx);
     let sampler_stop = Arc::clone(&stop_flag);
     let privacy_mode = config.privacy_mode;
@@ -419,6 +500,7 @@ pub fn start_server(
         .name("metrics-sampler".to_string())
         .spawn(move || {
             let sleep_dur = Duration::from_secs_f64(interval);
+            let mut next_tick = Instant::now();
             while !sampler_stop.load(Ordering::SeqCst) {
                 let snap = collector.sample_snapshot(interval, Some(50), privacy_mode);
                 match serde_json::to_vec(&snap) {
@@ -448,11 +530,23 @@ pub fn start_server(
                         sampler_ctx.condvar.notify_all();
                     }
                 }
-                let st = sampler_ctx.state.lock().unwrap();
+                next_tick += sleep_dur;
+                let now = Instant::now();
+                if next_tick < now {
+                    next_tick = now + sleep_dur;
+                }
+                let mut st = sampler_ctx.state.lock().unwrap();
+                while !st.stopped {
+                    let remaining = next_tick.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (new_st, _) = sampler_ctx.condvar.wait_timeout(st, remaining).unwrap();
+                    st = new_st;
+                }
                 if st.stopped {
                     break;
                 }
-                let _ = sampler_ctx.condvar.wait_timeout(st, sleep_dur);
             }
             if let Some(ref db) = sampler_db {
                 db.close();
@@ -460,7 +554,7 @@ pub fn start_server(
         })
         .map_err(|e| format!("failed to spawn sampler thread: {e}"))?;
 
-    // Accept loop thread using poll() for instant wakeup (<0.1ms) and zero busy-spin.
+    // Accept loop thread using poll() + bounded worker admission control.
     let accept_ctx = Arc::clone(&ctx);
     let accept_stop = Arc::clone(&stop_flag);
     let accept_thread = thread::Builder::new()
@@ -479,11 +573,29 @@ pub fn start_server(
                 }
                 loop {
                     match listener.accept() {
-                        Ok((stream, peer)) => {
+                        Ok((mut stream, peer)) => {
+                            if !accept_ctx.try_acquire_connection() {
+                                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                                let retry = accept_ctx.retry_after_header();
+                                write_response(
+                                    &mut stream,
+                                    "GET",
+                                    503,
+                                    "Service Unavailable",
+                                    "application/json",
+                                    b"{\"status\":\"error\",\"message\":\"Too many active connections\"}",
+                                    &[("Cache-Control", "no-store"), ("Retry-After", &retry)],
+                                );
+                                continue;
+                            }
                             let conn_ctx = Arc::clone(&accept_ctx);
-                            let _ = thread::Builder::new()
+                            if thread::Builder::new()
                                 .name("http-client".to_string())
-                                .spawn(move || handle_connection(stream, peer, conn_ctx));
+                                .spawn(move || handle_connection(stream, peer, conn_ctx))
+                                .is_err()
+                            {
+                                accept_ctx.release_connection();
+                            }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(_) => {
@@ -560,15 +672,15 @@ fn install_signal_handlers() {
     }
 }
 
-fn format_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
 fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext>) {
+    struct ConnGuard(Arc<ServerContext>);
+    impl Drop for ConnGuard {
+        fn drop(&mut self) {
+            self.0.release_connection();
+        }
+    }
+    let _conn_guard = ConnGuard(Arc::clone(&ctx));
+
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
@@ -577,18 +689,34 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
         return;
     };
     let mut reader = BufReader::new(stream);
+    let header_deadline = Instant::now() + SOCKET_TIMEOUT;
+    let mut total_header_bytes = 0usize;
 
-    // Read request line (bounded).
+    // Read request line (bounded by size and total header deadline).
     let mut request_line = String::new();
     match read_bounded_line(&mut reader, &mut request_line, MAX_REQUEST_LINE_BYTES) {
-        Ok(0) | Err(_) => return,
-        Ok(_) => {}
+        Ok(0) => return,
+        Ok(n) => total_header_bytes += n,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            write_response(
+                &mut writer,
+                "GET",
+                431,
+                "Request Header Fields Too Large",
+                "application/json",
+                b"{\"status\":\"error\",\"message\":\"Request line too long\"}",
+                &[("Cache-Control", "no-store")],
+            );
+            return;
+        }
+        Err(_) => return,
     }
     let trimmed_req = request_line.trim_end_matches(['\r', '\n']);
     let mut parts = trimmed_req.split_whitespace();
     let Some(method) = parts.next() else {
         write_response(
             &mut writer,
+            "GET",
             400,
             "Bad Request",
             "application/json",
@@ -600,6 +728,7 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
     let Some(target) = parts.next() else {
         write_response(
             &mut writer,
+            method,
             400,
             "Bad Request",
             "application/json",
@@ -609,16 +738,60 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
         return;
     };
 
-    // Read headers (bounded).
+    // Read headers with strict total deadline, line count cap, aggregate size cap,
+    // and mandatory blank-line terminator.
     let mut headers: HashMap<String, String> = HashMap::new();
-    for _ in 0..MAX_HEADER_LINES {
+    let mut saw_end_of_headers = false;
+    for _ in 0..=MAX_HEADER_LINES {
+        let Some(remaining) = header_deadline.checked_duration_since(Instant::now()) else {
+            write_response(
+                &mut writer,
+                method,
+                408,
+                "Request Timeout",
+                "application/json",
+                b"{\"status\":\"error\",\"message\":\"Request header timeout\"}",
+                &[("Cache-Control", "no-store")],
+            );
+            return;
+        };
+        let _ = reader.get_ref().set_read_timeout(Some(remaining));
+
         let mut line = String::new();
         match read_bounded_line(&mut reader, &mut line, MAX_REQUEST_LINE_BYTES) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
+            Ok(0) => return,
+            Ok(n) => {
+                total_header_bytes = total_header_bytes.saturating_add(n);
+                if total_header_bytes > MAX_TOTAL_HEADER_BYTES {
+                    write_response(
+                        &mut writer,
+                        method,
+                        431,
+                        "Request Header Fields Too Large",
+                        "application/json",
+                        b"{\"status\":\"error\",\"message\":\"Request headers too large\"}",
+                        &[("Cache-Control", "no-store")],
+                    );
+                    return;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                write_response(
+                    &mut writer,
+                    method,
+                    431,
+                    "Request Header Fields Too Large",
+                    "application/json",
+                    b"{\"status\":\"error\",\"message\":\"Request header line too long\"}",
+                    &[("Cache-Control", "no-store")],
+                );
+                return;
+            }
+            Err(_) => return,
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
+            saw_end_of_headers = true;
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
@@ -634,6 +807,19 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
         }
     }
 
+    if !saw_end_of_headers {
+        write_response(
+            &mut writer,
+            method,
+            431,
+            "Request Header Fields Too Large",
+            "application/json",
+            b"{\"status\":\"error\",\"message\":\"Too many request headers\"}",
+            &[("Cache-Control", "no-store")],
+        );
+        return;
+    }
+
     let (path, query) = split_target(target);
     eprintln!(
         "[INFO] {} - \"{} {}\"",
@@ -644,11 +830,12 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
 
     if method == "POST" {
         if !is_authorized(&ctx, &headers, None) {
-            write_unauthorized(&mut writer);
+            write_unauthorized(&mut writer, method);
             return;
         }
         write_response(
             &mut writer,
+            method,
             404,
             "Not Found",
             "application/json",
@@ -661,6 +848,7 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
     if method != "GET" && method != "HEAD" {
         write_response(
             &mut writer,
+            method,
             405,
             "Method Not Allowed",
             "application/json",
@@ -681,7 +869,7 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
             None
         },
     ) {
-        write_unauthorized(&mut writer);
+        write_unauthorized(&mut writer, method);
         return;
     }
 
@@ -701,18 +889,13 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
             }
             let extra_refs: Vec<(&str, &str)> =
                 extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            let body = if method == "HEAD" {
-                &[][..]
-            } else {
-                INDEX_HTML
-            };
-            write_response_with_len(
+            write_response(
                 &mut writer,
+                method,
                 200,
                 "OK",
                 "text/html; charset=utf-8",
-                body,
-                INDEX_HTML.len(),
+                INDEX_HTML,
                 &extra_refs,
             );
         }
@@ -729,6 +912,7 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
             let Some(payload) = snap_opt else {
                 write_response(
                     &mut writer,
+                    method,
                     503,
                     "Service Unavailable",
                     "application/json",
@@ -750,18 +934,13 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
                 let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
                 if encoder.write_all(&payload).is_ok() {
                     if let Ok(compressed) = encoder.finish() {
-                        let body = if method == "HEAD" {
-                            &[][..]
-                        } else {
-                            &compressed[..]
-                        };
-                        write_response_with_len(
+                        write_response(
                             &mut writer,
+                            method,
                             200,
                             "OK",
                             "application/json",
-                            body,
-                            compressed.len(),
+                            &compressed,
                             &[
                                 ("Cache-Control", "no-store"),
                                 ("Vary", "Accept-Encoding"),
@@ -773,27 +952,28 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
                 }
             }
 
-            let body = if method == "HEAD" {
-                &[][..]
-            } else {
-                &payload[..]
-            };
-            write_response_with_len(
+            write_response(
                 &mut writer,
+                method,
                 200,
                 "OK",
                 "application/json",
-                body,
-                payload.len(),
+                &payload,
                 &[("Cache-Control", "no-store"), ("Vary", "Accept-Encoding")],
             );
         }
         "/api/metrics/stream" => {
+            if method == "HEAD" {
+                let retry_after = ctx.retry_after_header();
+                write_sse_headers(&mut writer, &retry_after);
+                return;
+            }
             handle_sse_stream(&mut writer, &ctx);
         }
         _ => {
             write_response(
                 &mut writer,
+                method,
                 404,
                 "Not Found",
                 "application/json",
@@ -804,11 +984,28 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
     }
 }
 
+fn write_sse_headers(writer: &mut TcpStream, retry_after: &str) -> bool {
+    let mut header_buf = String::with_capacity(512);
+    header_buf.push_str("HTTP/1.1 200 OK\r\n");
+    header_buf.push_str("Server: cooler-btop\r\n");
+    header_buf.push_str("Content-Type: text/event-stream\r\n");
+    header_buf.push_str("Cache-Control: no-store\r\n");
+    header_buf.push_str("Connection: close\r\n");
+    header_buf.push_str("X-Accel-Buffering: no\r\n");
+    header_buf.push_str(&format!("Retry-After: {retry_after}\r\n"));
+    for &(name, value) in SECURITY_HEADERS {
+        header_buf.push_str(&format!("{name}: {value}\r\n"));
+    }
+    header_buf.push_str("\r\n");
+    writer.write_all(header_buf.as_bytes()).is_ok() && writer.flush().is_ok()
+}
+
 fn handle_sse_stream(writer: &mut TcpStream, ctx: &ServerContext) {
     let retry_after = ctx.retry_after_header();
     if !ctx.try_acquire_stream() {
         write_response(
             writer,
+            "GET",
             503,
             "Service Unavailable",
             "application/json",
@@ -826,19 +1023,7 @@ fn handle_sse_stream(writer: &mut TcpStream, ctx: &ServerContext) {
     }
     let _guard = StreamGuard(ctx);
 
-    let mut header_buf = String::with_capacity(512);
-    header_buf.push_str("HTTP/1.1 200 OK\r\n");
-    header_buf.push_str("Server: cooler-btop\r\n");
-    header_buf.push_str("Content-Type: text/event-stream\r\n");
-    header_buf.push_str("Cache-Control: no-store\r\n");
-    header_buf.push_str("Connection: close\r\n");
-    header_buf.push_str("X-Accel-Buffering: no\r\n");
-    header_buf.push_str(&format!("Retry-After: {retry_after}\r\n"));
-    for &(name, value) in SECURITY_HEADERS {
-        header_buf.push_str(&format!("{name}: {value}\r\n"));
-    }
-    header_buf.push_str("\r\n");
-    if writer.write_all(header_buf.as_bytes()).is_err() || writer.flush().is_err() {
+    if !write_sse_headers(writer, &retry_after) {
         return;
     }
 
@@ -923,7 +1108,12 @@ fn is_authorized(
     let mut provided: Option<String> = None;
 
     if let Some(auth) = headers.get("authorization") {
-        if auth.len() >= 7 && auth[..7].eq_ignore_ascii_case("bearer ") {
+        if auth
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"bearer "))
+        {
+            // Safe because prefix `b"bearer "` is 7 ASCII bytes.
             let tok = auth[7..].trim();
             if !tok.is_empty() {
                 provided = Some(tok.to_string());
@@ -951,9 +1141,10 @@ fn is_authorized(
     auth_token_matches(provided.as_deref(), Some(expected))
 }
 
-fn write_unauthorized(writer: &mut TcpStream) {
+fn write_unauthorized(writer: &mut TcpStream, method: &str) {
     write_response(
         writer,
+        method,
         401,
         "Unauthorized",
         "application/json",
@@ -967,37 +1158,19 @@ fn write_unauthorized(writer: &mut TcpStream) {
 
 fn write_response(
     writer: &mut TcpStream,
+    method: &str,
     status: u16,
     reason: &str,
     content_type: &str,
     body: &[u8],
     extra_headers: &[(&str, &str)],
 ) {
-    write_response_with_len(
-        writer,
-        status,
-        reason,
-        content_type,
-        body,
-        body.len(),
-        extra_headers,
-    );
-}
-
-fn write_response_with_len(
-    writer: &mut TcpStream,
-    status: u16,
-    reason: &str,
-    content_type: &str,
-    body: &[u8],
-    content_length: usize,
-    extra_headers: &[(&str, &str)],
-) {
+    let send_body = if method == "HEAD" { &[][..] } else { body };
     let mut header = String::with_capacity(512);
     header.push_str(&format!("HTTP/1.1 {status} {reason}\r\n"));
     header.push_str("Server: cooler-btop\r\n");
     header.push_str(&format!("Content-Type: {content_type}\r\n"));
-    header.push_str(&format!("Content-Length: {content_length}\r\n"));
+    header.push_str(&format!("Content-Length: {}\r\n", body.len()));
     header.push_str("Connection: close\r\n");
     for &(k, v) in SECURITY_HEADERS {
         header.push_str(&format!("{k}: {v}\r\n"));
@@ -1007,8 +1180,8 @@ fn write_response_with_len(
     }
     header.push_str("\r\n");
     let _ = writer.write_all(header.as_bytes());
-    if !body.is_empty() {
-        let _ = writer.write_all(body);
+    if !send_body.is_empty() {
+        let _ = writer.write_all(send_body);
     }
     let _ = writer.flush();
 }

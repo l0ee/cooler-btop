@@ -26,6 +26,8 @@ use crate::telemetry::{prepare_processes, DataCollector, MetricsSnapshot, Proces
 
 const HISTORY_LIMIT: usize = 240;
 const CAPTURE_LIMIT: usize = 300;
+const CAPTURE_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const SAMPLER_QUEUE_BOUND: usize = 4;
 const NOTICE_TTL: Duration = Duration::from_secs(4);
 const PET_INTERVAL: Duration = Duration::from_millis(300);
 
@@ -97,6 +99,7 @@ pub struct AppState {
     pub paused: bool,
     pub recording: bool,
     pub capture_limit: usize,
+    pub capture_bytes: usize,
     pub capture: Vec<(SystemTime, MetricsSnapshot)>,
     pub replay_index: Option<usize>,
     pub last_replay_step: Instant,
@@ -131,6 +134,7 @@ impl AppState {
             paused: false,
             recording: false,
             capture_limit: CAPTURE_LIMIT,
+            capture_bytes: 0,
             capture: Vec::new(),
             replay_index: None,
             last_replay_step: Instant::now(),
@@ -281,11 +285,23 @@ struct SamplerControl {
     wake_now: bool,
 }
 
+fn estimate_snapshot_bytes(snap: &MetricsSnapshot) -> usize {
+    let procs_bytes: usize = snap
+        .procs
+        .iter()
+        .map(|p| {
+            std::mem::size_of::<ProcessInfo>() + p.name.len() + p.username.len() + p.cmdline.len()
+        })
+        .sum();
+    procs_bytes + 4096
+}
+
 fn spawn_sampler(
     refresh_interval: f64,
     control: Arc<(Mutex<SamplerControl>, Condvar)>,
 ) -> (Receiver<(u64, MetricsSnapshot)>, thread::JoinHandle<()>) {
-    let (tx, rx) = mpsc::channel();
+    // Bounded channel prevents unbounded memory growth if the terminal blocks.
+    let (tx, rx) = mpsc::sync_channel(SAMPLER_QUEUE_BOUND);
     let handle = thread::Builder::new()
         .name("tui-telemetry-sampler".to_string())
         .spawn(move || {
@@ -306,8 +322,9 @@ fn spawn_sampler(
                 };
 
                 let snap = collector.sample_snapshot(refresh_interval, None, false);
-                if tx.send((gen, snap)).is_err() {
-                    break;
+                match tx.try_send((gen, snap)) {
+                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                    Err(mpsc::TrySendError::Disconnected(_)) => break,
                 }
 
                 let (lock, cvar) = &*control;
@@ -398,10 +415,17 @@ fn run_tui_inner(refresh_interval: f64, show_pet: bool) -> Result<(), String> {
             }
             let now = SystemTime::now();
             if app.recording {
-                app.capture.push((now, snap.clone()));
-                if app.capture.len() >= app.capture_limit {
+                let est = estimate_snapshot_bytes(&snap);
+                if app.capture_bytes.saturating_add(est) > CAPTURE_BYTE_BUDGET {
                     app.recording = false;
-                    app.set_notice("Recording full. Press e to replay.", false);
+                    app.set_notice("Recording memory budget reached. Press e to replay.", false);
+                } else {
+                    app.capture_bytes = app.capture_bytes.saturating_add(est);
+                    app.capture.push((now, snap.clone()));
+                    if app.capture.len() >= app.capture_limit {
+                        app.recording = false;
+                        app.set_notice("Recording full. Press e to replay.", false);
+                    }
                 }
             }
             app.apply_snapshot(snap, now);
@@ -613,6 +637,7 @@ fn handle_key(app: &mut AppState, control: &Arc<(Mutex<SamplerControl>, Condvar)
             app.recording = !app.recording;
             if app.recording {
                 app.capture.clear();
+                app.capture_bytes = 0;
                 sync_sampler(control, app.paused, true);
                 app.set_notice(
                     "Recording started (up to 300 samples). r stops; e replays.",

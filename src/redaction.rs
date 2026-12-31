@@ -27,16 +27,16 @@ pub fn normalize_link_identity(address: &str) -> Option<String> {
 
 /// Mask MAC-derived predictable interface names (`enx<mac>`, `wlx<mac>`, `wwx<mac>`).
 pub fn public_interface_name(name: &str) -> String {
-    if name.len() == 15 {
-        let prefix = &name[..3];
-        let rest = &name[3..];
-        if rest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            match prefix.to_ascii_lowercase().as_str() {
-                "enx" => return "Ethernet".to_string(),
-                "wlx" => return "Wi-Fi".to_string(),
-                "wwx" => return "WWAN".to_string(),
-                _ => {}
-            }
+    let bytes = name.as_bytes();
+    if bytes.len() == 15 && bytes[3..].iter().all(u8::is_ascii_hexdigit) {
+        if bytes[..3].eq_ignore_ascii_case(b"enx") {
+            return "Ethernet".to_string();
+        }
+        if bytes[..3].eq_ignore_ascii_case(b"wlx") {
+            return "Wi-Fi".to_string();
+        }
+        if bytes[..3].eq_ignore_ascii_case(b"wwx") {
+            return "WWAN".to_string();
         }
     }
     name.to_string()
@@ -44,7 +44,11 @@ pub fn public_interface_name(name: &str) -> String {
 
 /// Convert a storage source path into a public-safe label.
 pub fn public_storage_source(source: &str) -> String {
-    if source.len() >= 13 && source[..13].eq_ignore_ascii_case("/dev/disk/by-") {
+    if source
+        .as_bytes()
+        .get(..13)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"/dev/disk/by-"))
+    {
         return "Persistent device".to_string();
     }
     if source.contains(':') || source.starts_with("//") {
@@ -77,7 +81,6 @@ fn is_private_path_component(c: &str) -> bool {
     if is_hex_n(c, 12) || is_hex_n(c, 16) || is_mac_exact(c) {
         return true;
     }
-    // 4-4 hex (e.g. FAT volume UUIDs like 12AB-34CD)
     let b = c.as_bytes();
     b.len() == 9
         && b[4] == b'-'
@@ -165,8 +168,6 @@ fn redact_macs(input: &str) -> String {
 }
 
 fn redact_scoped_ipv6(input: &str) -> String {
-    // Matches `\[?[0-9a-f:.]+%[0-9a-z_.-]+\]?` containing at least one ':' before '%',
-    // bounded by non-alphanumeric characters.
     let b = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -290,7 +291,7 @@ fn redact_ips(input: &str) -> String {
                 let next_alnum = end < b.len() && b[end].is_ascii_alphanumeric();
                 if !next_alnum {
                     let candidate = &input[i..end];
-                    let stripped = candidate.trim_matches(|c| c == '[' || c == ']');
+                    let stripped = candidate.trim_matches(['[', ']']);
                     let addr = stripped.split('%').next().unwrap_or("");
                     if addr.parse::<IpAddr>().is_ok() {
                         out.push_str("[redacted]");
@@ -316,11 +317,11 @@ fn redact_mac_interfaces(input: &str) -> String {
         if !prev_alnum && i + 15 <= b.len() {
             let next_alnum = i + 15 < b.len() && b[i + 15].is_ascii_alphanumeric();
             if !next_alnum {
-                let prefix = &input[i..i + 3];
+                let prefix = &b[i..i + 3];
                 let rest = &b[i + 3..i + 15];
-                if (prefix.eq_ignore_ascii_case("enx")
-                    || prefix.eq_ignore_ascii_case("wlx")
-                    || prefix.eq_ignore_ascii_case("wwx"))
+                if (prefix.eq_ignore_ascii_case(b"enx")
+                    || prefix.eq_ignore_ascii_case(b"wlx")
+                    || prefix.eq_ignore_ascii_case(b"wwx"))
                     && rest.iter().all(|c| c.is_ascii_hexdigit())
                 {
                     out.push_str("[redacted]");
@@ -355,7 +356,7 @@ pub fn redact_private_tokens(value: &str) -> String {
     parts.join("/")
 }
 
-/// Redact `?token=...` or `&token=...` values in log strings.
+/// Redact `?token=...` or `&token=...` values in log strings (UTF-8 safe).
 pub fn redact_log_text(value: &str) -> String {
     let b = value.as_bytes();
     let mut out = String::with_capacity(value.len());
@@ -363,13 +364,17 @@ pub fn redact_log_text(value: &str) -> String {
     while i < b.len() {
         if (b[i] == b'?' || b[i] == b'&')
             && i + 7 <= b.len()
-            && value[i + 1..i + 7].eq_ignore_ascii_case("token=")
+            && b[i + 1..i + 7].eq_ignore_ascii_case(b"token=")
         {
             out.push_str(&value[i..i + 7]);
             out.push_str("[redacted]");
             i += 7;
-            while i < b.len() && b[i] != b'&' && !b[i].is_ascii_whitespace() && b[i] != b'"' {
-                i += 1;
+            while i < b.len() {
+                let ch = value[i..].chars().next().unwrap();
+                if ch == '&' || ch == '"' || ch.is_whitespace() {
+                    break;
+                }
+                i += ch.len_utf8();
             }
             continue;
         }
@@ -406,6 +411,29 @@ mod tests {
         assert_eq!(public_interface_name("wlx001122334455"), "Wi-Fi");
         assert_eq!(public_interface_name("wwx001122334455"), "WWAN");
         assert_eq!(public_interface_name("eth0"), "eth0");
+    }
+
+    #[test]
+    fn multibyte_utf8_never_panics() {
+        // Inputs with multibyte UTF-8 crossing fixed byte offsets (3, 7, 13, 15).
+        assert_eq!(public_interface_name("ééé001122334455"), "ééé001122334455");
+        assert_eq!(public_interface_name("€0123456789ab"), "€0123456789ab");
+        assert_eq!(
+            public_storage_source("/dev/disk/by€foo"),
+            "/dev/disk/by€foo"
+        );
+        assert_eq!(
+            redact_private_tokens("/mnt/€€€€€€€€€€€€€€€/enx001122334455"),
+            "/mnt/€€€€€€€€€€€€€€€/[redacted]"
+        );
+        assert_eq!(
+            redact_log_text("GET /?€€€token=secret HTTP/1.1"),
+            "GET /?€€€token=secret HTTP/1.1"
+        );
+        assert_eq!(
+            redact_log_text("GET /?token=s€crét&x=1 HTTP/1.1"),
+            "GET /?token=[redacted]&x=1 HTTP/1.1"
+        );
     }
 
     #[test]

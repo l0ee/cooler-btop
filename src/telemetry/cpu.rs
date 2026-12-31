@@ -110,11 +110,10 @@ impl CpuReader {
                 continue;
             }
 
-            // idle = idle + iowait; guest and guest_nice are already included in user/nice.
+            // idle = idle + iowait; guest and guest_nice are already included in user/nice,
+            // so summing the first 8 counters gives the true total jiffies.
             let idle = values[3].saturating_add(values[4]);
-            let sum_8: u64 = values[..8].iter().copied().fold(0u64, u64::saturating_add);
-            let guest = values[8].saturating_add(values[9]);
-            let total = sum_8.saturating_sub(guest);
+            let total: u64 = values[..8].iter().copied().fold(0u64, u64::saturating_add);
 
             if label == b"cpu" {
                 saw_global = true;

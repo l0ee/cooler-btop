@@ -35,15 +35,23 @@ pub fn read_process_identity(proc_path: &Path, pid: i32) -> Option<(u32, u64)> {
     Some((uid, start_time))
 }
 
-/// Allow PID signaling only when identity reads use the current PID namespace (`/proc`).
-pub fn proc_root_is_current_namespace() -> bool {
-    match std::env::var("HOST_PROC") {
-        Err(_) => true,
-        Ok(val) if val.is_empty() => false,
-        Ok(val) => match (fs::canonicalize(val), fs::canonicalize("/proc")) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        },
+/// Allow PID signaling only when the supplied procfs root belongs to the current PID namespace.
+pub fn proc_root_is_current_namespace(proc_path: &Path) -> bool {
+    let Ok(canon_arg) = fs::canonicalize(proc_path) else {
+        return false;
+    };
+    let Ok(canon_proc) = fs::canonicalize("/proc") else {
+        return false;
+    };
+    if canon_arg != canon_proc {
+        return false;
+    }
+    match (
+        fs::read_link(proc_path.join("self/ns/pid")),
+        fs::read_link("/proc/self/ns/pid"),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -70,9 +78,9 @@ pub fn terminate_process(
     if uid != my_uid {
         return Err("Only verified processes owned by your user can be terminated.".to_string());
     }
-    if !proc_root_is_current_namespace() {
+    if !proc_root_is_current_namespace(proc_path) {
         return Err(
-            "Process termination is disabled when HOST_PROC is outside this PID namespace."
+            "Process termination is disabled when procfs root is outside this PID namespace."
                 .to_string(),
         );
     }

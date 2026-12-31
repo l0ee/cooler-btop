@@ -228,6 +228,47 @@ fn synthetic_proc_and_sys_telemetry_end_to_end() {
 }
 
 #[test]
+fn guest_cpu_jiffies_are_not_double_subtracted() {
+    let tmp = TempDir::new().unwrap();
+    let proc_dir = tmp.path().join("proc");
+    let sys_dir = tmp.path().join("sys");
+    let root_dir = tmp.path().join("root");
+
+    write_file(
+        &proc_dir.join("stat"),
+        "cpu  100 0 0 100 0 0 0 0 50 0\ncpu0 100 0 0 100 0 0 0 0 50 0\n",
+    );
+    let mut collector = DataCollector::with_paths(TelemetryPaths {
+        proc_path: proc_dir.clone(),
+        sys_path: sys_dir,
+        host_root: root_dir,
+    });
+    // +100 user (of which +100 is guest), +0 idle => 100% CPU utilization, not 0%!
+    write_file(
+        &proc_dir.join("stat"),
+        "cpu  200 0 0 100 0 0 0 0 150 0\ncpu0 200 0 0 100 0 0 0 0 150 0\n",
+    );
+    let cpu = collector.get_cpu();
+    assert_eq!(cpu.total, 100.0);
+    assert_eq!(cpu.per_core, vec![100.0]);
+}
+
+#[test]
+fn process_termination_rejects_foreign_proc_root() {
+    let tmp = TempDir::new().unwrap();
+    assert!(!cooler_btop::process_control::proc_root_is_current_namespace(tmp.path()));
+    let my_uid = unsafe { libc::getuid() };
+    let res = cooler_btop::process_control::terminate_process(
+        tmp.path(),
+        999_999,
+        Some(my_uid),
+        Some(12345),
+    );
+    assert!(res.is_err());
+    assert!(res.unwrap_err().contains("PID namespace"));
+}
+
+#[test]
 fn live_host_smoke_collection() {
     let mut collector = DataCollector::new();
     let snap = collector.sample_snapshot(1.0, Some(20), false);

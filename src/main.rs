@@ -8,7 +8,7 @@ use cooler_btop::telemetry::MetricsSnapshot;
 use cooler_btop::ui::run_tui;
 
 const MIN_REFRESH_INTERVAL: f64 = 0.1;
-const MAX_REFRESH_INTERVAL: f64 = 86400.0;
+const MAX_REFRESH_INTERVAL: f64 = 3600.0;
 const VERSION_BANNER: &str = concat!("Cooler btop v", env!("CARGO_PKG_VERSION"));
 
 fn parse_interval(value: &str) -> Result<f64, String> {
@@ -91,7 +91,7 @@ struct Cli {
     #[arg(long, alias = "mask-process-args")]
     privacy_mode: bool,
 
-    /// Update interval in seconds (0.1-86400; default: 1.0)
+    /// Update interval in seconds (0.1-3600; default: 1.0)
     #[arg(long, value_parser = parse_interval, default_value = "1.0")]
     interval: f64,
 

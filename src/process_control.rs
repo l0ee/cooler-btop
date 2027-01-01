@@ -35,7 +35,8 @@ pub fn read_process_identity(proc_path: &Path, pid: i32) -> Option<(u32, u64)> {
     Some((uid, start_time))
 }
 
-/// Allow PID signaling only when the supplied procfs root belongs to the current PID namespace.
+/// Allow PID signaling only when the supplied procfs root is a genuine `procfs` mount
+/// whose PID numbering matches the caller's current PID namespace.
 pub fn proc_root_is_current_namespace(proc_path: &Path) -> bool {
     let Ok(canon_arg) = fs::canonicalize(proc_path) else {
         return false;
@@ -46,13 +47,24 @@ pub fn proc_root_is_current_namespace(proc_path: &Path) -> bool {
     if canon_arg != canon_proc {
         return false;
     }
-    match (
-        fs::read_link(proc_path.join("self/ns/pid")),
-        fs::read_link("/proc/self/ns/pid"),
-    ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+    // Verify the mount is actually procfs (PROC_SUPER_MAGIC = 0x9fa0).
+    let Ok(c_path) = std::ffi::CString::new(canon_arg.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    #[allow(clippy::unnecessary_cast)]
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut sfs) } != 0
+        || (sfs.f_type as u64) != (libc::PROC_SUPER_MAGIC as u64)
+    {
+        return false;
     }
+    // Verify procfs PID numbering matches our PID namespace: in an ancestor-mounted
+    // /proc, `/proc/self` resolves to the ancestor PID rather than `getpid()`.
+    let my_pid = std::process::id().to_string();
+    matches!(
+        fs::read_link(proc_path.join("self")),
+        Ok(target) if target.to_str() == Some(my_pid.as_str())
+    )
 }
 
 /// Send `SIGTERM` to `pid` using Linux `pidfd_open` + `pidfd_send_signal` after

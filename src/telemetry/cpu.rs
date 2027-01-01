@@ -181,9 +181,9 @@ impl CpuReader {
                     }
                     self.last_cgroup_usage_usec = Some(cur_usec);
                     self.last_cgroup_time = Some(now);
-                } else if host_cores > 0.0 {
-                    global_pct = (global_pct * (host_cores / cg.quota_cores)).clamp(0.0, 100.0);
                 }
+                // When cpu.stat usage_usec is unavailable, preserve host global_pct instead of
+                // rescaling by host_cores/quota_cores (which can make an idle cgroup look saturated).
             }
         }
 

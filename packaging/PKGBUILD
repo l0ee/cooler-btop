@@ -9,7 +9,8 @@ license=('MIT')
 depends=('glibc')
 makedepends=('cargo' 'rust')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+# Pin the verified SHA-256 digest from the release SHA256SUMS before building.
+sha256sums=('REPLACE_WITH_RELEASE_TARBALL_SHA256')
 
 prepare() {
   cd "${srcdir}/${pkgname}-${pkgver}"

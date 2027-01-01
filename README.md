@@ -98,6 +98,12 @@ Launch **Cooler btop** from the desktop application grid or run `cooler-btop`
 in a terminal. The RPM installs `/usr/bin/cooler-btop`; it does not replace or
 conflict with `btop`, install a system service, or start daemon mode.
 
+> **Note on static `musl` builds & NVIDIA GPUs:** Static `musl` release
+> tarballs and `.deb` packages are self-contained across Linux distributions.
+> Because static `musl` does not support `dlopen`, NVIDIA GPU telemetry in
+> static builds automatically falls back to throttled `nvidia-smi` queries
+> (whereas glibc builds load `libnvidia-ml.so.1` in-process when available).
+
 ## Container Daemon
 
 The container bind is non-loopback, so Compose requires an authentication token

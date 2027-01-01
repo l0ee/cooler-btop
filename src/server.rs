@@ -256,6 +256,7 @@ pub struct ServerConfig {
     pub max_connections: usize,
     pub stale_after: Option<f64>,
     pub heartbeat_interval: Duration,
+    pub header_timeout: Duration,
 }
 
 impl Default for ServerConfig {
@@ -272,6 +273,7 @@ impl Default for ServerConfig {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             stale_after: None,
             heartbeat_interval: HEARTBEAT_INTERVAL,
+            header_timeout: SOCKET_TIMEOUT,
         }
     }
 }
@@ -292,6 +294,7 @@ struct ServerContext {
     interval: f64,
     stale_after: Duration,
     heartbeat_interval: Duration,
+    header_timeout: Duration,
     max_stream_clients: usize,
     auth_token: Option<String>,
     db_logger: Option<Arc<DbLogger>>,
@@ -491,6 +494,7 @@ pub fn start_server(
         interval,
         stale_after: Duration::from_secs_f64(stale_after_secs),
         heartbeat_interval: config.heartbeat_interval,
+        header_timeout: config.header_timeout,
         max_stream_clients: config.max_stream_clients,
         auth_token,
         db_logger: db_logger.clone(),
@@ -695,12 +699,17 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
         return;
     };
     let mut reader = BufReader::new(stream);
-    let header_deadline = Instant::now() + SOCKET_TIMEOUT;
+    let header_deadline = Instant::now() + ctx.header_timeout;
     let mut total_header_bytes = 0usize;
 
-    // Read request line (bounded by size and total header deadline).
+    // Read request line (bounded by size and total absolute header deadline).
     let mut request_line = String::new();
-    match read_bounded_line(&mut reader, &mut request_line, MAX_REQUEST_LINE_BYTES) {
+    match read_bounded_line(
+        &mut reader,
+        &mut request_line,
+        MAX_REQUEST_LINE_BYTES,
+        header_deadline,
+    ) {
         Ok(0) => return,
         Ok(n) => total_header_bytes += n,
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
@@ -711,6 +720,23 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
                 "Request Header Fields Too Large",
                 "application/json",
                 b"{\"status\":\"error\",\"message\":\"Request line too long\"}",
+                &[("Cache-Control", "no-store")],
+            );
+            return;
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            write_response(
+                &mut writer,
+                "GET",
+                408,
+                "Request Timeout",
+                "application/json",
+                b"{\"status\":\"error\",\"message\":\"Request header timeout\"}",
                 &[("Cache-Control", "no-store")],
             );
             return;
@@ -749,22 +775,13 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
     let mut headers: HashMap<String, String> = HashMap::new();
     let mut saw_end_of_headers = false;
     for _ in 0..=MAX_HEADER_LINES {
-        let Some(remaining) = header_deadline.checked_duration_since(Instant::now()) else {
-            write_response(
-                &mut writer,
-                method,
-                408,
-                "Request Timeout",
-                "application/json",
-                b"{\"status\":\"error\",\"message\":\"Request header timeout\"}",
-                &[("Cache-Control", "no-store")],
-            );
-            return;
-        };
-        let _ = reader.get_ref().set_read_timeout(Some(remaining));
-
         let mut line = String::new();
-        match read_bounded_line(&mut reader, &mut line, MAX_REQUEST_LINE_BYTES) {
+        match read_bounded_line(
+            &mut reader,
+            &mut line,
+            MAX_REQUEST_LINE_BYTES,
+            header_deadline,
+        ) {
             Ok(0) => return,
             Ok(n) => {
                 total_header_bytes = total_header_bytes.saturating_add(n);
@@ -789,6 +806,23 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
                     "Request Header Fields Too Large",
                     "application/json",
                     b"{\"status\":\"error\",\"message\":\"Request header line too long\"}",
+                    &[("Cache-Control", "no-store")],
+                );
+                return;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                write_response(
+                    &mut writer,
+                    method,
+                    408,
+                    "Request Timeout",
+                    "application/json",
+                    b"{\"status\":\"error\",\"message\":\"Request header timeout\"}",
                     &[("Cache-Control", "no-store")],
                 );
                 return;
@@ -1349,10 +1383,24 @@ fn read_bounded_line(
     reader: &mut BufReader<TcpStream>,
     out: &mut String,
     limit: usize,
+    deadline: Instant,
 ) -> std::io::Result<usize> {
     let mut buf = Vec::new();
     let mut total = 0usize;
     loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "header deadline exceeded",
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "header deadline exceeded",
+            ));
+        }
+        let _ = reader.get_ref().set_read_timeout(Some(remaining));
         let available = reader.fill_buf()?;
         if available.is_empty() {
             break;

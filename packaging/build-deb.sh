@@ -63,21 +63,33 @@ install -Dm 0644 "$ROOT_DIR/README.md" "$pkg_root/usr/share/doc/cooler-btop/READ
 
 installed_kb=$(du -sk "$pkg_root/usr" | awk '{print $1}')
 
-cat > "$pkg_root/DEBIAN/control" <<EOF
-Package: cooler-btop
-Version: ${VERSION}
-Section: utils
-Priority: optional
-Architecture: ${DEB_ARCH}
-Installed-Size: ${installed_kb}
-Maintainer: l0ee <l0ee@users.noreply.github.com>
-Homepage: https://github.com/l0ee/cooler-btop
-Description: Fast, low-overhead Linux system monitor
- Cooler btop is a native Rust Linux system monitor displaying CPU, memory,
- storage, network, GPU, and process telemetry in a fast terminal interface.
- An explicitly started local read-only web dashboard and JSON/SSE API is
- also available.
-EOF
+# Detect dynamic runtime library linkage so non-static builds declare Depends cleanly.
+depends_line=""
+if command -v ldd >/dev/null 2>&1; then
+    ldd_out=$(ldd "$BINARY_PATH" 2>&1 || true)
+    if printf '%s' "$ldd_out" | grep -q 'libc\.so\.6'; then
+        depends_line="Depends: libc6"
+    fi
+fi
+
+{
+    printf 'Package: cooler-btop\n'
+    printf 'Version: %s\n' "$VERSION"
+    printf 'Section: utils\n'
+    printf 'Priority: optional\n'
+    printf 'Architecture: %s\n' "$DEB_ARCH"
+    printf 'Installed-Size: %s\n' "$installed_kb"
+    if [ -n "$depends_line" ]; then
+        printf '%s\n' "$depends_line"
+    fi
+    printf 'Maintainer: l0ee <l0ee@users.noreply.github.com>\n'
+    printf 'Homepage: https://github.com/l0ee/cooler-btop\n'
+    printf 'Description: Fast, low-overhead Linux system monitor\n'
+    printf ' Cooler btop is a native Rust Linux system monitor displaying CPU, memory,\n'
+    printf ' storage, network, GPU, and process telemetry in a fast terminal interface.\n'
+    printf ' An explicitly started local read-only web dashboard and JSON/SSE API is\n'
+    printf ' also available.\n'
+} > "$pkg_root/DEBIAN/control"
 chmod 0644 "$pkg_root/DEBIAN/control"
 
 out_deb="${OUTPUT_DIR}/cooler-btop_${VERSION}_${DEB_ARCH}.deb"

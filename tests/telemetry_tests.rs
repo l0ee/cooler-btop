@@ -304,20 +304,24 @@ fn cgroup_v2_limits_memory_and_cpu_quota() {
         &proc_dir.join("stat"),
         "cpu  100 0 0 300 0 0 0 0 0 0\ncpu0 25 0 0 75 0 0 0 0 0 0\ncpu1 25 0 0 75 0 0 0 0 0 0\ncpu2 25 0 0 75 0 0 0 0 0 0\ncpu3 25 0 0 75 0 0 0 0 0 0\n",
     );
-    // Host has 16 GiB RAM, container cgroup v2 is capped at 512 MiB with 256 MiB used.
+    // Host has 16 GiB RAM. Leaf cgroup (/kubepods/pod1/ctr1) is unlimited ("max"),
+    // while intermediate ancestor (/kubepods) enforces 512 MiB memory and 2.0-core CPU quota.
     write_file(
         &proc_dir.join("meminfo"),
         "MemTotal:       16777216 kB\nMemFree:         8388608 kB\nMemAvailable:   10485760 kB\n",
     );
-    write_file(&proc_dir.join("self/cgroup"), "0::/kubepods/pod1\n");
-    let cg_dir = sys_dir.join("fs/cgroup/kubepods/pod1");
+    write_file(&proc_dir.join("self/cgroup"), "0::/kubepods/pod1/ctr1\n");
+    let parent_cg = sys_dir.join("fs/cgroup/kubepods");
+    let leaf_cg = sys_dir.join("fs/cgroup/kubepods/pod1/ctr1");
     let limit = 512 * 1024 * 1024u64;
     let current = 256 * 1024 * 1024u64;
-    write_file(&cg_dir.join("memory.max"), &format!("{limit}\n"));
-    write_file(&cg_dir.join("memory.current"), &format!("{current}\n"));
-    write_file(&cg_dir.join("memory.stat"), "anon 1000\nfile 67108864\n");
-    // Container CPU quota: 2.0 cores out of 4 host cores
-    write_file(&cg_dir.join("cpu.max"), "200000 100000\n");
+    write_file(&parent_cg.join("memory.max"), &format!("{limit}\n"));
+    write_file(&parent_cg.join("memory.current"), &format!("{current}\n"));
+    write_file(&parent_cg.join("memory.stat"), "anon 1000\nfile 67108864\n");
+    write_file(&parent_cg.join("cpu.max"), "200000 100000\n");
+    write_file(&parent_cg.join("cpu.stat"), "usage_usec 1000000\n");
+    write_file(&leaf_cg.join("memory.max"), "max\n");
+    write_file(&leaf_cg.join("cpu.max"), "max 100000\n");
 
     let mut collector = DataCollector::with_paths(TelemetryPaths {
         proc_path: proc_dir.clone(),
@@ -325,11 +329,9 @@ fn cgroup_v2_limits_memory_and_cpu_quota() {
         host_root: root_dir,
     });
 
-    // Host advances +100 active out of +400 total (25% of 4 cores => 50% of 2-core quota).
-    write_file(
-        &proc_dir.join("stat"),
-        "cpu  200 0 0 600 0 0 0 0 0 0\ncpu0 50 0 0 150 0 0 0 0 0 0\ncpu1 50 0 0 150 0 0 0 0 0 0\ncpu2 50 0 0 150 0 0 0 0 0 0\ncpu3 50 0 0 150 0 0 0 0 0 0\n",
-    );
+    // Advance cgroup usage_usec over a small sleep so cgroup CPU delta is exercised directly.
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    write_file(&parent_cg.join("cpu.stat"), "usage_usec 1040000\n");
 
     let mem = collector.get_mem();
     assert_eq!(mem.mem.total, limit);
@@ -341,10 +343,14 @@ fn cgroup_v2_limits_memory_and_cpu_quota() {
 
     let cpu = collector.get_cpu();
     assert_eq!(cpu.cgroup_cpu_quota, Some(2.0));
-    assert_eq!(cpu.total, 50.0);
+    assert!(
+        cpu.total > 0.0 && cpu.total <= 100.0,
+        "expected positive cgroup usage_usec CPU %, got {}",
+        cpu.total
+    );
 
-    // Unlimited ("max") cgroup falls back to host memory totals
-    write_file(&cg_dir.join("memory.max"), "max\n");
+    // Unlimited ("max") across all ancestors falls back to host memory totals
+    write_file(&parent_cg.join("memory.max"), "max\n");
     let mem_unlimited = collector.get_mem();
     assert_eq!(mem_unlimited.mem.total, 16_777_216 * 1024);
     assert_eq!(mem_unlimited.mem.cgroup_limit, None);
@@ -526,4 +532,82 @@ fn per_process_io_parsing_and_details_modal_fallback() {
         .find(|(k, _)| *k == "Disk I/O")
         .expect("Disk I/O row present");
     assert_eq!(io_row.1, "R 2.0MB / W 512.0KB");
+}
+
+#[test]
+fn ipv4_saturation_does_not_crowd_out_ipv6_listeners() {
+    let tmp = TempDir::new().unwrap();
+    let proc_dir = tmp.path().join("proc");
+    let mut tcp4 = String::from("  sl local_address rem_address st\n");
+    for i in 0..25u16 {
+        let port = 8000 + i;
+        tcp4.push_str(&format!("  {i}: 0100007F:{port:04X} 00000000:0000 0A\n"));
+    }
+    let tcp6 = "\
+  sl local_address rem_address st
+   0: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A
+   1: 00000000000000000000000000000000:2328 00000000000000000000000000000000:0000 0A
+";
+    write_file(&proc_dir.join("net/tcp"), &tcp4);
+    write_file(&proc_dir.join("net/tcp6"), tcp6);
+
+    let collector = DataCollector::with_paths(TelemetryPaths {
+        proc_path: proc_dir,
+        sys_path: tmp.path().join("sys"),
+        host_root: tmp.path().join("root"),
+    });
+    let conns = collector.get_connections();
+    assert_eq!(conns.len(), 20);
+    assert!(conns.iter().any(|c| c.proto == "TCP6" && c.port == 443));
+    assert!(conns.iter().any(|c| c.proto == "TCP6" && c.port == 9000));
+    assert!(conns.iter().any(|c| c.proto == "TCP" && c.port == 8000));
+}
+
+#[test]
+fn intel_xe_gpu_energy_delta_and_per_gt_clock() {
+    let tmp = TempDir::new().unwrap();
+    let dev = tmp.path().join("sys/class/drm/card0/device");
+    write_file(&dev.join("vendor"), "0x8086\n");
+    write_file(&dev.join("tile0/gt0/freq0/cur_freq"), "1450\n");
+    write_file(&dev.join("hwmon/hwmon0/energy1_input"), "10000000\n");
+
+    let mut collector = DataCollector::with_paths(TelemetryPaths {
+        proc_path: tmp.path().join("proc"),
+        sys_path: tmp.path().join("sys"),
+        host_root: tmp.path().join("root"),
+    });
+    let first = collector.get_gpu();
+    let intel1 = first
+        .iter()
+        .find(|g| g.vendor.as_deref() == Some("Intel"))
+        .expect("Intel Xe GPU should be detected");
+    assert_eq!(intel1.clock_graphics_mhz, Some(1450.0));
+    assert_eq!(intel1.power_w, None);
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    // +1.5 Joules (1_500_000 uJ) over ~0.05s => ~30 W
+    write_file(&dev.join("hwmon/hwmon0/energy1_input"), "11500000\n");
+    let second = collector.get_gpu();
+    let intel2 = second
+        .iter()
+        .find(|g| g.vendor.as_deref() == Some("Intel"))
+        .expect("Intel Xe GPU should be detected on second tick");
+    assert_eq!(intel2.clock_graphics_mhz, Some(1450.0));
+    assert!(
+        intel2.power_w.is_some_and(|w| w > 0.0),
+        "expected positive power_w from energy1_input delta, got {:?}",
+        intel2.power_w
+    );
+    assert_eq!(intel2.status, "available");
+}
+
+#[test]
+fn config_toml_fifo_rejected_without_blocking() {
+    let tmp = TempDir::new().unwrap();
+    let fifo_path = tmp.path().join("config.toml");
+    let c_path = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed");
+    let err = UserConfig::load_from_path(&fifo_path).expect_err("FIFO config must be rejected");
+    assert!(err.contains("regular file"), "unexpected error: {err}");
 }

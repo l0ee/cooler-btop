@@ -133,11 +133,12 @@ impl UserConfig {
         }
 
         let parent_fd = open_anchored_parent_dir(parent, false)?;
+        // O_NONBLOCK prevents stalling on a FIFO before fstat rejects non-regular files.
         let fd = unsafe {
             libc::openat(
                 parent_fd.as_raw_fd(),
                 file_name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
             )
         };
         if fd < 0 {

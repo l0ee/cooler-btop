@@ -459,3 +459,93 @@ fn history_endpoint_enforces_auth_bounds_and_returns_logged_points() {
 
     srv_db.shutdown();
 }
+
+#[test]
+fn fragmented_request_line_and_header_enforce_absolute_deadline() {
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        interval: 0.2,
+        header_timeout: Duration::from_millis(250),
+        ..ServerConfig::default()
+    };
+    let mut srv = start_server(cfg, DataCollector::new()).unwrap();
+    let addr = srv.addr();
+    wait_for_ready(addr, None);
+
+    // 1. Fragmented request line stalled past absolute deadline -> 408 Request Timeout
+    {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"GET /api/met").unwrap();
+        s.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        let _ = s.write_all(b"rics");
+        let _ = s.flush();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let resp = String::from_utf8_lossy(&raw);
+        assert!(
+            resp.starts_with("HTTP/1.1 408 "),
+            "expected 408 for stalled request line, got: {resp}"
+        );
+    }
+
+    // 2. Fragmented header line stalled past absolute deadline -> 408 Request Timeout
+    {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"GET /api/metrics HTTP/1.1\r\nHost: local")
+            .unwrap();
+        s.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        let _ = s.write_all(b"host");
+        let _ = s.flush();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let resp = String::from_utf8_lossy(&raw);
+        assert!(
+            resp.starts_with("HTTP/1.1 408 "),
+            "expected 408 for stalled header line, got: {resp}"
+        );
+    }
+
+    srv.shutdown();
+}
+
+#[test]
+fn history_bucketing_spans_full_window_when_rows_exceed_limit() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("bucket.sqlite");
+    let logger = DbLogger::open(db_path.to_str().unwrap(), 1000).unwrap();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    // Seed 60 rows evenly spaced across the last 600 seconds directly into SQLite.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        for i in 0..60 {
+            let ts = now - 600.0 + (i as f64) * 10.0;
+            conn.execute(
+                "INSERT INTO metrics (timestamp, cpu_total, mem_used, net_down, net_up) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![ts, i as f64, 1024.0 * (i as f64 + 1.0), 10.0, 5.0],
+            )
+            .unwrap();
+        }
+    }
+
+    let points = logger.query_history(700, 10).unwrap();
+    assert!(
+        points.len() <= 10 && points.len() >= 5,
+        "expected bucketed points <= 10, got {}",
+        points.len()
+    );
+    let span = points.last().unwrap().timestamp - points.first().unwrap().timestamp;
+    assert!(
+        span > 400.0,
+        "bucketed history should span the full window, got span={span}s"
+    );
+    logger.close();
+}

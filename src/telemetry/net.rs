@@ -200,19 +200,32 @@ impl NetReader {
     }
 
     pub fn sample_connections(&self) -> Vec<ConnectionInfo> {
-        let mut conns = Vec::with_capacity(MAX_CONNECTIONS);
-        let mut seen: HashSet<(String, u16)> = HashSet::new();
+        let tcp4 = fs::read_to_string(self.proc_path.join("net/tcp"))
+            .map(|c| parse_listening_tcp_with_proto(&c, "TCP"))
+            .unwrap_or_default();
+        let tcp6 = fs::read_to_string(self.proc_path.join("net/tcp6"))
+            .map(|c| parse_listening_tcp_with_proto(&c, "TCP6"))
+            .unwrap_or_default();
 
-        for (rel_path, proto) in [("net/tcp", "TCP"), ("net/tcp6", "TCP6")] {
-            if let Ok(content) = fs::read_to_string(self.proc_path.join(rel_path)) {
-                for conn in parse_listening_tcp_with_proto(&content, proto) {
-                    if seen.insert((conn.proto.clone(), conn.port)) {
-                        conns.push(conn);
-                        if conns.len() >= MAX_CONNECTIONS {
-                            return conns;
-                        }
-                    }
+        // Interleave IPv4 and IPv6 listeners so a saturated IPv4 table cannot crowd out IPv6.
+        let mut conns = Vec::with_capacity(MAX_CONNECTIONS);
+        let mut i4 = tcp4.into_iter();
+        let mut i6 = tcp6.into_iter();
+        while conns.len() < MAX_CONNECTIONS {
+            let mut progressed = false;
+            if let Some(c4) = i4.next() {
+                conns.push(c4);
+                progressed = true;
+                if conns.len() >= MAX_CONNECTIONS {
+                    break;
                 }
+            }
+            if let Some(c6) = i6.next() {
+                conns.push(c6);
+                progressed = true;
+            }
+            if !progressed {
+                break;
             }
         }
         conns

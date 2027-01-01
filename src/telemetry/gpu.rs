@@ -2,6 +2,7 @@
 //! and throttled `nvidia-smi` fallback.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CStr};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -56,6 +57,7 @@ type DrmDeviceEntry = (String, PathBuf, String);
 pub struct GpuReader {
     sys_path: PathBuf,
     drm_cache: Option<(Instant, Vec<DrmDeviceEntry>)>,
+    drm_energy_prev: HashMap<String, (u64, Instant)>,
     nvml: Option<NvmlHandle>,
     nvml_attempted: bool,
     nvidia_cache: Vec<GpuMetrics>,
@@ -70,6 +72,7 @@ impl GpuReader {
         Self {
             sys_path,
             drm_cache: None,
+            drm_energy_prev: HashMap::new(),
             nvml: None,
             nvml_attempted: false,
             nvidia_cache: Vec::new(),
@@ -148,13 +151,36 @@ impl GpuReader {
                 .filter(|v| v.is_finite());
 
             let hwmon = read_drm_hwmon(&path);
+            let mut power_w = hwmon.power_w;
+            if power_w.is_none() {
+                if let Some(energy_uj) = hwmon.energy_uj {
+                    let now = Instant::now();
+                    if let Some(&(prev_uj, prev_at)) = self.drm_energy_prev.get(&card) {
+                        let dt = now.duration_since(prev_at).as_secs_f64();
+                        if dt > 0.0 && energy_uj >= prev_uj {
+                            let watts = ((energy_uj - prev_uj) as f64 / 1_000_000.0) / dt;
+                            if watts.is_finite() {
+                                power_w = Some(round1(watts));
+                            }
+                        }
+                    }
+                    self.drm_energy_prev.insert(card.clone(), (energy_uj, now));
+                }
+            }
 
             let mut clock_gr = hwmon.clock_graphics_mhz;
             let mut clock_mem = hwmon.clock_memory_mhz;
             if vendor == "Intel" && clock_gr.is_none() {
                 let card_path = self.sys_path.join("class/drm").join(&card);
-                for rel in ["gt_cur_freq_mhz", "gt/gt0/rps_cur_freq_mhz"] {
-                    if let Some(val) = read_trimmed_text(&card_path.join(rel))
+                // Check both i915 (card*/gt*) and Intel Xe (card*/device/tile0/gt0/freq0/*) paths.
+                let candidates = [
+                    card_path.join("gt_cur_freq_mhz"),
+                    card_path.join("gt/gt0/rps_cur_freq_mhz"),
+                    path.join("tile0/gt0/freq0/act_freq"),
+                    path.join("tile0/gt0/freq0/cur_freq"),
+                ];
+                for cand in &candidates {
+                    if let Some(val) = read_trimmed_text(cand)
                         .and_then(|s| s.parse::<f64>().ok())
                         .filter(|v| v.is_finite() && *v >= 0.0)
                     {
@@ -180,7 +206,7 @@ impl GpuReader {
 
             let has_rich = load.is_some()
                 || hwmon.temperature.is_some()
-                || hwmon.power_w.is_some()
+                || power_w.is_some()
                 || mem_total.is_some();
             let status = if has_rich {
                 "available"
@@ -194,7 +220,7 @@ impl GpuReader {
             rec.clock_graphics_mhz = clock_gr;
             rec.clock_memory_mhz = clock_mem;
             rec.temperature = hwmon.temperature;
-            rec.power_w = hwmon.power_w;
+            rec.power_w = power_w;
             rec.fan_pct = hwmon.fan_pct;
             rec.mem_used = mem_used;
             rec.mem_total = mem_total;
@@ -299,6 +325,7 @@ impl GpuReader {
 pub struct DrmHwmonTelemetry {
     pub temperature: Option<f64>,
     pub power_w: Option<f64>,
+    pub energy_uj: Option<u64>,
     pub fan_pct: Option<f64>,
     pub clock_graphics_mhz: Option<f64>,
     pub clock_memory_mhz: Option<f64>,
@@ -332,6 +359,10 @@ pub fn read_drm_hwmon(device_path: &Path) -> DrmHwmonTelemetry {
                 .and_then(|s| s.parse::<f64>().ok())
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .map(|uw| round1(uw / 1_000_000.0));
+        }
+        if out.energy_uj.is_none() {
+            out.energy_uj =
+                read_trimmed_text(&dir.join("energy1_input")).and_then(|s| s.parse::<u64>().ok());
         }
         if out.fan_pct.is_none() {
             out.fan_pct = read_hwmon_fan_pct(&dir);

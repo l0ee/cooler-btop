@@ -29,6 +29,11 @@ jobs:
     - name: Run daemon security and SQLite hardening tests
       run: cargo test --locked --test server_tests
 
+    - name: Run Rust dependency advisory audit (cargo-audit)
+      run: |
+        cargo install --locked cargo-audit
+        cargo audit --deny warnings
+
     - name: Install yamllint
       run: sudo apt-get update && sudo apt-get install -y --no-install-recommends yamllint
 
@@ -36,7 +41,7 @@ jobs:
       run: yamllint -d relaxed .github/workflows/*.yml docker-compose.yml
 
     - name: Validate shell scripts
-      run: shellcheck install.sh packaging/verify-rpm.sh
+      run: shellcheck install.sh packaging/verify-rpm.sh packaging/build-deb.sh
 
     - name: Validate GitHub Actions expressions
       run: |

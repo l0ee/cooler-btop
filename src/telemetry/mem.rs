@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
+use super::cgroup::read_cgroup_memory;
 use super::cpu::{parse_u64_ascii, round1};
 
 const MAX_MEMINFO_BYTES: usize = 64 * 1024;
@@ -18,6 +19,8 @@ pub struct MemDetail {
     pub free: u64,
     pub buffers: u64,
     pub cached: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_limit: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -36,15 +39,17 @@ pub struct MemMetrics {
 
 pub struct MemReader {
     proc_path: PathBuf,
+    sys_path: PathBuf,
     mem_file: Option<File>,
     buf: Vec<u8>,
 }
 
 impl MemReader {
-    pub fn new(proc_path: PathBuf) -> Self {
+    pub fn new(proc_path: PathBuf, sys_path: PathBuf) -> Self {
         let mem_file = File::open(proc_path.join("meminfo")).ok();
         Self {
             proc_path,
+            sys_path,
             mem_file,
             buf: Vec::with_capacity(4096),
         }
@@ -69,7 +74,26 @@ impl MemReader {
             return MemMetrics::default();
         }
 
-        parse_meminfo_bytes(&self.buf)
+        let mut metrics = parse_meminfo_bytes(&self.buf);
+        if let Some(cg) = read_cgroup_memory(&self.proc_path, &self.sys_path) {
+            if metrics.mem.total == 0 || cg.limit_bytes < metrics.mem.total {
+                let total = cg.limit_bytes;
+                let used = cg.current_bytes.min(total);
+                let avail = total.saturating_sub(used);
+                let cached = cg.file_bytes.unwrap_or(0).min(total);
+                metrics.mem = MemDetail {
+                    total,
+                    available: avail,
+                    percent: round1((used as f64 / total as f64) * 100.0),
+                    used,
+                    free: avail,
+                    buffers: 0,
+                    cached,
+                    cgroup_limit: Some(total),
+                };
+            }
+        }
+        metrics
     }
 }
 
@@ -165,6 +189,7 @@ pub fn parse_meminfo_bytes(raw: &[u8]) -> MemMetrics {
             free: mem_free.unwrap_or(avail),
             buffers,
             cached,
+            cgroup_limit: None,
         },
         swap: SwapDetail {
             total: swap_total,

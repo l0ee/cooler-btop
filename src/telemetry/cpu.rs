@@ -5,6 +5,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use super::cgroup::read_cgroup_cpu_quota;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CpuMetrics {
@@ -12,6 +15,8 @@ pub struct CpuMetrics {
     pub per_core: Vec<f64>,
     pub core_ids: Vec<usize>,
     pub freq: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_cpu_quota: Option<f64>,
 }
 
 pub struct CpuReader {
@@ -24,6 +29,8 @@ pub struct CpuReader {
     last_per_core_total: HashMap<usize, u64>,
     last_per_core_idle: HashMap<usize, u64>,
     has_baseline: bool,
+    last_cgroup_usage_usec: Option<u64>,
+    last_cgroup_time: Option<Instant>,
 }
 
 impl CpuReader {
@@ -39,6 +46,8 @@ impl CpuReader {
             last_per_core_total: HashMap::new(),
             last_per_core_idle: HashMap::new(),
             has_baseline: false,
+            last_cgroup_usage_usec: None,
+            last_cgroup_time: None,
         };
         // Warm baseline on construction so the first real tick has deltas.
         let _ = reader.sample();
@@ -153,11 +162,37 @@ impl CpuReader {
         self.last_per_core_total = new_per_core_total;
         self.last_per_core_idle = new_per_core_idle;
 
+        let mut cgroup_cpu_quota = None;
+        if let Some(cg) = read_cgroup_cpu_quota(&self.proc_path, &self.sys_path) {
+            let host_cores = per_core.len() as f64;
+            if host_cores == 0.0 || cg.quota_cores < host_cores {
+                cgroup_cpu_quota = Some((cg.quota_cores * 100.0).round() / 100.0);
+                let now = Instant::now();
+                if let Some(cur_usec) = cg.usage_usec {
+                    if let (Some(prev_usec), Some(prev_time)) =
+                        (self.last_cgroup_usage_usec, self.last_cgroup_time)
+                    {
+                        let dt_usec = now.duration_since(prev_time).as_secs_f64() * 1_000_000.0;
+                        if dt_usec > 0.0 {
+                            let delta_usec = cur_usec.saturating_sub(prev_usec) as f64;
+                            global_pct = ((delta_usec / (dt_usec * cg.quota_cores)) * 100.0)
+                                .clamp(0.0, 100.0);
+                        }
+                    }
+                    self.last_cgroup_usage_usec = Some(cur_usec);
+                    self.last_cgroup_time = Some(now);
+                } else if host_cores > 0.0 {
+                    global_pct = (global_pct * (host_cores / cg.quota_cores)).clamp(0.0, 100.0);
+                }
+            }
+        }
+
         CpuMetrics {
             total: round1(global_pct),
             per_core,
             core_ids,
             freq: self.read_freq_mhz(),
+            cgroup_cpu_quota,
         }
     }
 

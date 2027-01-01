@@ -21,8 +21,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::config::{ThemeName, UserConfig};
 use crate::process_control::{load_process_details, terminate_process, ProcessDetails};
 use crate::telemetry::{prepare_processes, DataCollector, MetricsSnapshot, ProcessInfo};
+use crate::ui::format::ThemePalette;
 
 const HISTORY_LIMIT: usize = 240;
 const CAPTURE_LIMIT: usize = 300;
@@ -89,6 +91,7 @@ pub struct AppState {
     pub proc_path: PathBuf,
     pub refresh_interval: f64,
     pub show_pet: bool,
+    pub theme: ThemeName,
     pub pet_tick: u64,
     pub focus: PanelFocus,
     pub scrolls: HashMap<PanelFocus, u16>,
@@ -119,16 +122,17 @@ pub struct AppState {
 }
 
 impl AppState {
-    fn new(proc_path: PathBuf, refresh_interval: f64, show_pet: bool) -> Self {
+    fn new(proc_path: PathBuf, config: &UserConfig) -> Self {
         Self {
             proc_path,
-            refresh_interval,
-            show_pet,
+            refresh_interval: config.refresh_interval,
+            show_pet: config.show_pet,
+            theme: config.theme,
             pet_tick: 0,
             focus: PanelFocus::Proc,
             scrolls: HashMap::new(),
-            sort_key: "cpu_percent",
-            tree_view: false,
+            sort_key: config.sort_key,
+            tree_view: config.tree_view,
             proc_filter: String::new(),
             filter_active: false,
             paused: false,
@@ -152,6 +156,10 @@ impl AppState {
             notice: None,
             should_quit: false,
         }
+    }
+
+    pub fn palette(&self) -> ThemePalette {
+        ThemePalette::for_theme(self.theme)
     }
 
     pub fn panel_scroll(&self, panel: PanelFocus) -> u16 {
@@ -349,8 +357,8 @@ fn restore_terminal() {
     let _ = stdout.flush();
 }
 
-pub fn run_tui(refresh_interval: f64, show_pet: bool, desktop: bool) -> i32 {
-    let result = run_tui_inner(refresh_interval, show_pet);
+pub fn run_tui(config: UserConfig, desktop: bool, startup_notice: Option<String>) -> i32 {
+    let result = run_tui_inner(config, startup_notice);
     match result {
         Ok(()) => 0,
         Err(err) => {
@@ -369,7 +377,7 @@ pub fn run_tui(refresh_interval: f64, show_pet: bool, desktop: bool) -> i32 {
     }
 }
 
-fn run_tui_inner(refresh_interval: f64, show_pet: bool) -> Result<(), String> {
+fn run_tui_inner(config: UserConfig, startup_notice: Option<String>) -> Result<(), String> {
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
@@ -391,7 +399,11 @@ fn run_tui_inner(refresh_interval: f64, show_pet: bool) -> Result<(), String> {
 
     let proc_path =
         PathBuf::from(std::env::var("HOST_PROC").unwrap_or_else(|_| "/proc".to_string()));
-    let mut app = AppState::new(proc_path, refresh_interval, show_pet);
+    let refresh_interval = config.refresh_interval;
+    let mut app = AppState::new(proc_path, &config);
+    if let Some(msg) = startup_notice {
+        app.set_notice(msg, true);
+    }
     let control = Arc::new((
         Mutex::new(SamplerControl {
             paused: false,
@@ -703,6 +715,10 @@ fn handle_key(app: &mut AppState, control: &Arc<(Mutex<SamplerControl>, Condvar)
         KeyCode::Char('t') => {
             app.tree_view = !app.tree_view;
             app.refresh_processes();
+        }
+        KeyCode::Char('T') => {
+            app.theme = app.theme.next();
+            app.set_notice(format!("Theme: {}", app.theme.display_name()), false);
         }
         KeyCode::Char('g') => {
             app.focus = PanelFocus::Proc;

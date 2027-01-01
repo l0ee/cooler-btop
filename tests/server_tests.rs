@@ -316,6 +316,7 @@ fn sqlite_logger_enforces_permissions_symlinks_and_retention() {
         per_core: vec![12.5],
         core_ids: vec![0],
         freq: 2500.0,
+        ..Default::default()
     };
     let mem = MemMetrics {
         mem: MemDetail {
@@ -353,4 +354,108 @@ fn sqlite_logger_enforces_permissions_symlinks_and_retention() {
     let link = dir.path().join("symlink.sqlite");
     symlink(&nested, &link).unwrap();
     assert!(DbLogger::open(link.to_str().unwrap(), 10).is_err());
+}
+
+#[test]
+fn history_endpoint_enforces_auth_bounds_and_returns_logged_points() {
+    // 1. Without --log-db, /api/history returns 404 with security headers and Cache-Control: no-store
+    let cfg_no_db = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        interval: 0.1,
+        auth_token: Some("hist-secret".to_string()),
+        ..ServerConfig::default()
+    };
+    let mut srv_no_db = start_server(cfg_no_db, DataCollector::new()).unwrap();
+    let addr_no_db = srv_no_db.addr();
+    wait_for_ready(addr_no_db, Some("Authorization: Bearer hist-secret"));
+
+    // Unauthenticated rejected with 401
+    let (st, _, _) = http_request(
+        addr_no_db,
+        "GET /api/history HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 401);
+
+    // Query token rejected on /api/history
+    let (st, _, _) = http_request(
+        addr_no_db,
+        "GET /api/history?token=hist-secret HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 401);
+
+    // Authenticated returns 404 when logging is disabled
+    let (st, hdrs, _) = http_request(
+        addr_no_db,
+        "GET /api/history HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer hist-secret\r\n\r\n",
+    );
+    assert_eq!(st, 404);
+    assert!(hdrs.contains("Cache-Control: no-store"));
+    assert!(hdrs.contains("Content-Security-Policy:"));
+    srv_no_db.shutdown();
+
+    // 2. With --log-db active, /api/history validates bounds and returns chronological points
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("hist.sqlite");
+    let cfg_db = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        interval: 0.1,
+        auth_token: Some("hist-secret".to_string()),
+        db_path: Some(db_path.to_string_lossy().into_owned()),
+        log_retention: 100,
+        ..ServerConfig::default()
+    };
+    let mut srv_db = start_server(cfg_db, DataCollector::new()).unwrap();
+    let addr_db = srv_db.addr();
+    wait_for_ready(addr_db, Some("Authorization: Bearer hist-secret"));
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Out-of-bounds range / limit rejected with 400
+    let (st_bad_range, _, _) = http_request(
+        addr_db,
+        "GET /api/history?range=0 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer hist-secret\r\n\r\n",
+    );
+    assert_eq!(st_bad_range, 400);
+
+    let (st_huge_range, _, _) = http_request(
+        addr_db,
+        "GET /api/history?range=99999999 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer hist-secret\r\n\r\n",
+    );
+    assert_eq!(st_huge_range, 400);
+
+    let (st_bad_limit, _, _) = http_request(
+        addr_db,
+        "GET /api/history?limit=99999 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer hist-secret\r\n\r\n",
+    );
+    assert_eq!(st_bad_limit, 400);
+
+    let (st_nan, _, _) = http_request(
+        addr_db,
+        "GET /api/history?limit=abc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer hist-secret\r\n\r\n",
+    );
+    assert_eq!(st_nan, 400);
+
+    // Valid bounded request succeeds with security headers, Cache-Control: no-store, and points
+    let (st_ok, hdrs_ok, body_ok) = http_request(
+        addr_db,
+        "GET /api/history?range=300&limit=50 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer hist-secret\r\n\r\n",
+    );
+    assert_eq!(st_ok, 200);
+    assert!(hdrs_ok.contains("Cache-Control: no-store"));
+    assert!(hdrs_ok.contains("X-Content-Type-Options: nosniff"));
+    assert!(hdrs_ok.contains("Content-Security-Policy:"));
+    let v: serde_json::Value = serde_json::from_slice(&body_ok).unwrap();
+    assert_eq!(v["range_secs"], 300);
+    assert_eq!(v["limit"], 50);
+    let points = v["points"].as_array().unwrap();
+    assert!(
+        !points.is_empty(),
+        "expected at least one logged metric row"
+    );
+    for w in points.windows(2) {
+        assert!(w[0]["timestamp"].as_f64().unwrap() <= w[1]["timestamp"].as_f64().unwrap());
+    }
+
+    srv_db.shutdown();
 }

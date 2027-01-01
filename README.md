@@ -8,11 +8,11 @@ direct `/proc` and `/sys` readers and a Ratatui terminal interface.
 
 | Area | Capabilities |
 | --- | --- |
-| Terminal | Ratatui interface, process filtering, tree view, per-core grids, Braille graphs |
-| Telemetry | Direct Linux `/proc` and `/sys` readers for CPU, memory, disk, network, GPU, ports, and processes |
-| Local dashboard | Optional read-only HTTP/SSE server with embedded HTML dashboard and gzip JSON |
-| History | In-memory capture/replay (up to 300 samples) and optional SQLite logging in daemon mode |
-| Packaging | Single native binary, Fedora/Nobara 44 desktop RPM, and minimal container image |
+| Terminal | Ratatui interface, 4 built-in themes (`~/.config/cooler-btop/config.toml`), process filtering, tree view, Braille graphs |
+| Telemetry | Direct Linux `/proc` & `/sys` readers (cgroup v2 aware, IPv4/IPv6 listening ports, DRM `hwmon` & dynamic NVML GPU, per-process disk I/O) |
+| Local dashboard | Optional read-only HTTP/SSE server with embedded HTML dashboard, `/api/history` view, and gzip JSON |
+| History | In-memory capture/replay (up to 300 samples) and optional SQLite logging + `/api/history` in daemon mode |
+| Packaging | Static `musl` (`x86_64`/`aarch64`) tarballs, Fedora/Nobara 44 RPM, Debian `.deb`, Arch `PKGBUILD`, and minimal container image |
 
 ## Features
 
@@ -34,9 +34,10 @@ direct `/proc` and `/sys` readers and a Ratatui terminal interface.
 - `g`: focus the process table
 - `f` / `/`: filter processes (`Enter` apply, `Esc` clear)
 - `t`: toggle flat list / process tree
+- `T`: cycle color theme (`Obsidian`, `Catppuccin`, `Nord`, `Gruvbox`)
 - `c`: sort by CPU
 - `m`: sort by memory
-- `Enter`: inspect selected process
+- `Enter`: inspect selected process (including `/proc/<pid>/io` disk I/O)
 - `k`: request termination of the selected process (defaults to Cancel)
 - `p` / `space`: pause or resume
 - `r`: start or stop an in-memory recording
@@ -48,6 +49,22 @@ direct `/proc` and `/sys` readers and a Ratatui terminal interface.
 Recordings hold up to 300 samples, remain in memory, and are lost when the
 application exits. Process inspection and termination are disabled during
 replay.
+
+## Configuration & Themes
+
+Optional TUI defaults can be stored in `~/.config/cooler-btop/config.toml`
+(or `$XDG_CONFIG_HOME/cooler-btop/config.toml`):
+
+```toml
+refresh_interval = 1.0
+sort_key = "cpu_percent" # or "memory_percent"
+tree_view = false
+show_pet = true
+theme = "obsidian"       # obsidian | catppuccin | nord | gruvbox
+```
+
+CLI flags (`--interval`, `--theme`, `--no-pet`) override the config file, and
+pressing `T` switches themes live.
 
 ## Building from Source
 
@@ -116,6 +133,8 @@ arguments with process names, and `--log-retention N` to cap SQLite history at
 | `make test` | Run unit and integration tests |
 | `make lint` | Check `rustfmt` and `clippy -D warnings` |
 | `make release-bin` | Build optimized native release binary |
+| `make musl-tarball` | Build static `musl` release tarball |
+| `make deb-binary` | Build Debian `.deb` package in `dist/` |
 | `make benchmark` | Measure per-subsystem tick latency and RSS |
 | `make source-dist` | Build deterministic vendored source tarball |
 

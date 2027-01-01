@@ -14,9 +14,6 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      id-token: write
-      attestations: write
-      artifact-metadata: write
     outputs:
       version: ${{ steps.project_version.outputs.version }}
       arch: ${{ steps.project_version.outputs.arch }}
@@ -53,16 +50,11 @@ jobs:
         test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
         git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
 
-    - name: Build and validate release artifacts
+    - name: Build and validate Fedora release artifacts
       run: make release
 
-    - name: Verify release checksums
+    - name: Verify Fedora checksums
       run: cd dist && sha256sum --check SHA256SUMS
-
-    - name: Attest release artifacts
-      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-      with:
-        subject-checksums: dist/SHA256SUMS
 
     - name: Confirm package was not installed
       run: |
@@ -73,38 +65,106 @@ jobs:
         test "$query_status" -eq 1
         test "$query_output" = "package cooler-btop is not installed"
 
-    - name: Upload release artifacts
+    - name: Upload Fedora release artifacts
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
-        name: release-files
+        name: release-fedora
         path: |
           dist/cooler-btop-${{ steps.project_version.outputs.version }}-1.fc44.${{ steps.project_version.outputs.arch }}.rpm
           dist/cooler-btop-${{ steps.project_version.outputs.version }}-1.fc44.src.rpm
           dist/cooler-btop-${{ steps.project_version.outputs.version }}.tar.gz
-          dist/SHA256SUMS
+        if-no-files-found: error
+
+  build-musl:
+    needs: build
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+        - target: x86_64-unknown-linux-musl
+          runner: ubuntu-24.04
+          deb_arch: amd64
+        - target: aarch64-unknown-linux-musl
+          runner: ubuntu-24.04-arm
+          deb_arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      with:
+        persist-credentials: false
+
+    - name: Install musl build dependencies
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools dpkg
+
+    - name: Add Rust musl target
+      run: rustup target add "${{ matrix.target }}"
+
+    - name: Build static musl release tarball
+      env:
+        MUSL_TARGET: ${{ matrix.target }}
+      run: |
+        make musl-tarball MUSL_TARGET="$MUSL_TARGET"
+        "target/${MUSL_TARGET}/release/cooler-btop" --version
+
+    - name: Build Debian package from static binary
+      run: |
+        packaging/build-deb.sh \
+          "target/${{ matrix.target }}/release/cooler-btop" \
+          dist \
+          "${{ matrix.deb_arch }}"
+
+    - name: Upload musl and Debian artifacts
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: release-${{ matrix.target }}
+        path: |
+          dist/cooler-btop-${{ needs.build.outputs.version }}-${{ matrix.target }}.tar.gz
+          dist/cooler-btop_${{ needs.build.outputs.version }}_${{ matrix.deb_arch }}.deb
         if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [ build, build-musl ]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment:
       name: release
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
 
     steps:
-    - name: Download release artifacts
+    - name: Download all release artifacts
       uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
       with:
-        name: release-files
+        pattern: release-*
+        merge-multiple: true
         path: dist
 
-    - name: Verify downloaded artifacts
+    - name: Generate and verify unified SHA256SUMS
       run: |
-        test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 4
         cd dist
+        test "$(find . -maxdepth 1 -type f | wc -l)" -eq 7
+        LC_ALL=C sha256sum \
+          "cooler-btop-${{ needs.build.outputs.version }}-1.fc44.${{ needs.build.outputs.arch }}.rpm" \
+          "cooler-btop-${{ needs.build.outputs.version }}-1.fc44.src.rpm" \
+          "cooler-btop-${{ needs.build.outputs.version }}.tar.gz" \
+          "cooler-btop-${{ needs.build.outputs.version }}-x86_64-unknown-linux-musl.tar.gz" \
+          "cooler-btop-${{ needs.build.outputs.version }}-aarch64-unknown-linux-musl.tar.gz" \
+          "cooler-btop_${{ needs.build.outputs.version }}_amd64.deb" \
+          "cooler-btop_${{ needs.build.outputs.version }}_arm64.deb" \
+          > SHA256SUMS
         sha256sum --check SHA256SUMS
+
+    - name: Attest release artifacts
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      with:
+        subject-checksums: dist/SHA256SUMS
 
     - name: Create GitHub release
       env:
@@ -115,5 +175,9 @@ jobs:
         dist/cooler-btop-${{ needs.build.outputs.version }}-1.fc44.${{ needs.build.outputs.arch }}.rpm
         dist/cooler-btop-${{ needs.build.outputs.version }}-1.fc44.src.rpm
         dist/cooler-btop-${{ needs.build.outputs.version }}.tar.gz
+        dist/cooler-btop-${{ needs.build.outputs.version }}-x86_64-unknown-linux-musl.tar.gz
+        dist/cooler-btop-${{ needs.build.outputs.version }}-aarch64-unknown-linux-musl.tar.gz
+        dist/cooler-btop_${{ needs.build.outputs.version }}_amd64.deb
+        dist/cooler-btop_${{ needs.build.outputs.version }}_arm64.deb
         dist/SHA256SUMS
         --verify-tag --generate-notes

@@ -230,6 +230,14 @@ pub fn load_process_details(
         Some(inodes) => count_matching_sockets(proc_path, &inodes).to_string(),
         None => "Unavailable".to_string(),
     };
+    let disk_io_str = match read_process_io(&pid_dir.join("io")) {
+        Some((read_bytes, write_bytes)) => format!(
+            "R {} / W {}",
+            format_bytes(read_bytes as f64),
+            format_bytes(write_bytes as f64)
+        ),
+        None => "Unavailable".to_string(),
+    };
 
     if let (Some(uid), Some(start)) = (expected_uid, expected_start_time) {
         if read_process_identity(proc_path, pid) != Some((uid, start)) {
@@ -248,6 +256,7 @@ pub fn load_process_details(
             ("Status", state),
             ("Created", created),
             ("Memory", mem_str),
+            ("Disk I/O", disk_io_str),
             ("Threads", threads),
             ("Open FDs", open_fds_str),
             ("Connections", conns_str),
@@ -318,4 +327,27 @@ fn count_matching_sockets(proc_path: &Path, inodes: &HashSet<String>) -> usize {
         }
     }
     count
+}
+
+/// Parse `/proc/<pid>/io` `read_bytes` and `write_bytes` counters.
+/// Returns `None` when the file is unreadable (e.g. `EACCES` on another user's process) or malformed.
+pub fn read_process_io(io_path: &Path) -> Option<(u64, u64)> {
+    let content = fs::read_to_string(io_path).ok()?;
+    parse_proc_io(&content)
+}
+
+pub fn parse_proc_io(content: &str) -> Option<(u64, u64)> {
+    let mut read_bytes: Option<u64> = None;
+    let mut write_bytes: Option<u64> = None;
+    for line in content.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            if key == "read_bytes" {
+                read_bytes = v.trim().parse::<u64>().ok();
+            } else if key == "write_bytes" {
+                write_bytes = v.trim().parse::<u64>().ok();
+            }
+        }
+    }
+    Some((read_bytes?, write_bytes?))
 }

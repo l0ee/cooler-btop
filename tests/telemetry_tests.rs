@@ -1,14 +1,19 @@
 use cooler_btop::braille::make_braille_graph;
+use cooler_btop::config::{ThemeName, UserConfig};
+use cooler_btop::process_control::{load_process_details, parse_proc_io};
 use cooler_btop::redaction::{
     normalize_link_identity, public_interface_name, public_storage_source, redact_private_tokens,
 };
+use cooler_btop::telemetry::gpu::read_drm_hwmon;
 use cooler_btop::telemetry::mem::parse_meminfo_bytes;
-use cooler_btop::telemetry::net::parse_listening_tcp;
+use cooler_btop::telemetry::net::{parse_listening_tcp, parse_listening_tcp6};
 use cooler_btop::telemetry::procs::{
     bound_cmdline, build_process_tree, prepare_processes, ProcessInfo,
 };
 use cooler_btop::telemetry::{DataCollector, TelemetryPaths};
+use cooler_btop::ui::format::ThemePalette;
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -286,4 +291,239 @@ fn live_host_smoke_collection() {
         "/mnt/[redacted]"
     );
     assert_eq!(normalize_link_identity("00:00:00:00:00:00"), None);
+}
+
+#[test]
+fn cgroup_v2_limits_memory_and_cpu_quota() {
+    let tmp = TempDir::new().unwrap();
+    let proc_dir = tmp.path().join("proc");
+    let sys_dir = tmp.path().join("sys");
+    let root_dir = tmp.path().join("root");
+
+    write_file(
+        &proc_dir.join("stat"),
+        "cpu  100 0 0 300 0 0 0 0 0 0\ncpu0 25 0 0 75 0 0 0 0 0 0\ncpu1 25 0 0 75 0 0 0 0 0 0\ncpu2 25 0 0 75 0 0 0 0 0 0\ncpu3 25 0 0 75 0 0 0 0 0 0\n",
+    );
+    // Host has 16 GiB RAM, container cgroup v2 is capped at 512 MiB with 256 MiB used.
+    write_file(
+        &proc_dir.join("meminfo"),
+        "MemTotal:       16777216 kB\nMemFree:         8388608 kB\nMemAvailable:   10485760 kB\n",
+    );
+    write_file(&proc_dir.join("self/cgroup"), "0::/kubepods/pod1\n");
+    let cg_dir = sys_dir.join("fs/cgroup/kubepods/pod1");
+    let limit = 512 * 1024 * 1024u64;
+    let current = 256 * 1024 * 1024u64;
+    write_file(&cg_dir.join("memory.max"), &format!("{limit}\n"));
+    write_file(&cg_dir.join("memory.current"), &format!("{current}\n"));
+    write_file(&cg_dir.join("memory.stat"), "anon 1000\nfile 67108864\n");
+    // Container CPU quota: 2.0 cores out of 4 host cores
+    write_file(&cg_dir.join("cpu.max"), "200000 100000\n");
+
+    let mut collector = DataCollector::with_paths(TelemetryPaths {
+        proc_path: proc_dir.clone(),
+        sys_path: sys_dir.clone(),
+        host_root: root_dir,
+    });
+
+    // Host advances +100 active out of +400 total (25% of 4 cores => 50% of 2-core quota).
+    write_file(
+        &proc_dir.join("stat"),
+        "cpu  200 0 0 600 0 0 0 0 0 0\ncpu0 50 0 0 150 0 0 0 0 0 0\ncpu1 50 0 0 150 0 0 0 0 0 0\ncpu2 50 0 0 150 0 0 0 0 0 0\ncpu3 50 0 0 150 0 0 0 0 0 0\n",
+    );
+
+    let mem = collector.get_mem();
+    assert_eq!(mem.mem.total, limit);
+    assert_eq!(mem.mem.used, current);
+    assert_eq!(mem.mem.available, limit - current);
+    assert_eq!(mem.mem.percent, 50.0);
+    assert_eq!(mem.mem.cached, 67_108_864);
+    assert_eq!(mem.mem.cgroup_limit, Some(limit));
+
+    let cpu = collector.get_cpu();
+    assert_eq!(cpu.cgroup_cpu_quota, Some(2.0));
+    assert_eq!(cpu.total, 50.0);
+
+    // Unlimited ("max") cgroup falls back to host memory totals
+    write_file(&cg_dir.join("memory.max"), "max\n");
+    let mem_unlimited = collector.get_mem();
+    assert_eq!(mem_unlimited.mem.total, 16_777_216 * 1024);
+    assert_eq!(mem_unlimited.mem.cgroup_limit, None);
+}
+
+#[test]
+fn ipv6_and_ipv4_listening_ports_parsed_and_deduplicated() {
+    let tcp6 = "\
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 20001
+   1: 00000000000000000000000001000000:01BB 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 20002
+   2: CORRUPT_LINE 0000:0000 0A 0 0 0
+   3: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 20003
+   4: 00000000000000000000000000000000:0050 00000000000000000000000000000000:0000 01 00000000:00000000 00:00000000 00000000     0        0 20004
+";
+    let conns6 = parse_listening_tcp6(tcp6);
+    assert_eq!(conns6.len(), 2);
+    assert_eq!(conns6[0].port, 443);
+    assert_eq!(conns6[0].proto, "TCP6");
+    assert_eq!(conns6[1].port, 8080);
+    assert_eq!(conns6[1].proto, "TCP6");
+
+    let tmp = TempDir::new().unwrap();
+    let proc_dir = tmp.path().join("proc");
+    let sys_dir = tmp.path().join("sys");
+    let root_dir = tmp.path().join("root");
+    write_file(
+        &proc_dir.join("net/tcp"),
+        "  sl local_address rem_address st\n   0: 0100007F:0050 00000000:0000 0A\n   1: 00000000:0050 00000000:0000 0A\n",
+    );
+    write_file(&proc_dir.join("net/tcp6"), tcp6);
+
+    let collector = DataCollector::with_paths(TelemetryPaths {
+        proc_path: proc_dir,
+        sys_path: sys_dir,
+        host_root: root_dir,
+    });
+    let combined = collector.get_connections();
+    assert_eq!(combined.len(), 3);
+    assert_eq!(combined[0].proto, "TCP");
+    assert_eq!(combined[0].port, 80);
+    assert_eq!(combined[1].proto, "TCP6");
+    assert_eq!(combined[1].port, 443);
+    assert_eq!(combined[2].proto, "TCP6");
+    assert_eq!(combined[2].port, 8080);
+}
+
+#[test]
+fn drm_hwmon_gpu_telemetry_reads_temp_fan_power_and_clocks() {
+    let tmp = TempDir::new().unwrap();
+    let dev = tmp.path().join("sys/class/drm/card0/device");
+    write_file(&dev.join("vendor"), "0x1002\n");
+    write_file(&dev.join("gpu_busy_percent"), "62\n");
+    write_file(&dev.join("mem_info_vram_used"), "2147483648\n");
+    write_file(&dev.join("mem_info_vram_total"), "8589934592\n");
+    write_file(&dev.join("hwmon/hwmon3/temp1_label"), "edge\n");
+    write_file(&dev.join("hwmon/hwmon3/temp1_input"), "63500\n");
+    write_file(&dev.join("hwmon/hwmon3/power1_average"), "145500000\n");
+    write_file(&dev.join("hwmon/hwmon3/pwm1"), "128\n");
+    write_file(&dev.join("hwmon/hwmon3/pwm1_max"), "255\n");
+    write_file(&dev.join("hwmon/hwmon3/freq1_input"), "2100000000\n");
+    write_file(&dev.join("hwmon/hwmon3/freq2_input"), "1000000000\n");
+
+    let hw = read_drm_hwmon(&dev);
+    assert_eq!(hw.temperature, Some(63.5));
+    assert_eq!(hw.power_w, Some(145.5));
+    assert_eq!(hw.fan_pct, Some(50.2));
+    assert_eq!(hw.clock_graphics_mhz, Some(2100.0));
+    assert_eq!(hw.clock_memory_mhz, Some(1000.0));
+
+    let mut collector = DataCollector::with_paths(TelemetryPaths {
+        proc_path: tmp.path().join("proc"),
+        sys_path: tmp.path().join("sys"),
+        host_root: tmp.path().join("root"),
+    });
+    let gpus = collector.get_gpu();
+    let amd = gpus
+        .iter()
+        .find(|g| g.vendor.as_deref() == Some("AMD"))
+        .expect("AMD GPU should be detected");
+    assert_eq!(amd.load, Some(62.0));
+    assert_eq!(amd.temperature, Some(63.5));
+    assert_eq!(amd.power_w, Some(145.5));
+    assert_eq!(amd.fan_pct, Some(50.2));
+    assert_eq!(amd.clock_graphics_mhz, Some(2100.0));
+    assert_eq!(amd.clock_memory_mhz, Some(1000.0));
+    assert_eq!(amd.mem_pct, Some(25.0));
+    assert_eq!(amd.status, "available");
+}
+
+#[test]
+fn config_toml_loading_themes_and_symlink_rejection() {
+    let parsed = UserConfig::parse_toml(
+        "\
+# Cooler btop user config
+[ui]
+refresh_interval = 0.5
+sort_key = \"memory_percent\"
+tree_view = true
+show_pet = false
+theme = \"nord\" # inline comment
+",
+    )
+    .unwrap();
+    assert_eq!(parsed.refresh_interval, 0.5);
+    assert_eq!(parsed.sort_key, "memory_percent");
+    assert!(parsed.tree_view);
+    assert!(!parsed.show_pet);
+    assert_eq!(parsed.theme, ThemeName::Nord);
+
+    // Invalid theme rejected
+    assert!(UserConfig::parse_toml("theme = \"neon-invalid\"\n").is_err());
+    // Invalid interval rejected
+    assert!(UserConfig::parse_toml("refresh_interval = 0.01\n").is_err());
+
+    // Theme cycler visits all 4 themes and produces distinct palettes
+    let mut t = ThemeName::Obsidian;
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        seen.push(t);
+        let _ = ThemePalette::for_theme(t);
+        t = t.next();
+    }
+    assert_eq!(t, ThemeName::Obsidian);
+    assert_eq!(
+        seen,
+        vec![
+            ThemeName::Obsidian,
+            ThemeName::Catppuccin,
+            ThemeName::Nord,
+            ThemeName::Gruvbox
+        ]
+    );
+
+    // File loading & symlink rejection
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    assert_eq!(UserConfig::load_from_path(&cfg_path).unwrap(), None);
+    write_file(&cfg_path, "theme = \"gruvbox\"\ntree_view = true\n");
+    let loaded = UserConfig::load_from_path(&cfg_path).unwrap().unwrap();
+    assert_eq!(loaded.theme, ThemeName::Gruvbox);
+    assert!(loaded.tree_view);
+
+    let link_path = tmp.path().join("link.toml");
+    symlink(&cfg_path, &link_path).unwrap();
+    assert!(UserConfig::load_from_path(&link_path).is_err());
+}
+
+#[test]
+fn per_process_io_parsing_and_details_modal_fallback() {
+    let io_raw = "rchar: 12345\nwchar: 6789\nread_bytes: 2097152\nwrite_bytes: 524288\n";
+    assert_eq!(parse_proc_io(io_raw), Some((2_097_152, 524_288)));
+    assert_eq!(parse_proc_io("rchar: 100\n"), None);
+
+    let tmp = TempDir::new().unwrap();
+    let proc_dir = tmp.path().join("proc");
+    write_file(&proc_dir.join("stat"), "btime 1700000000\n");
+    write_file(
+        &proc_dir.join("99/stat"),
+        "99 (worker) S 1 99 99 0 -1 0 0 0 0 0 10 5 0 0 20 0 1 0 500 100000 50 0\n",
+    );
+    write_file(&proc_dir.join("99/cmdline"), "worker\0--run\0");
+
+    // Without /proc/99/io => "Unavailable"
+    let details_no_io = load_process_details(&proc_dir, 99, None, None, 1024 * 1024).unwrap();
+    let io_row = details_no_io
+        .rows
+        .iter()
+        .find(|(k, _)| *k == "Disk I/O")
+        .expect("Disk I/O row present");
+    assert_eq!(io_row.1, "Unavailable");
+
+    // With /proc/99/io => formatted read/write bytes
+    write_file(&proc_dir.join("99/io"), io_raw);
+    let details_with_io = load_process_details(&proc_dir, 99, None, None, 1024 * 1024).unwrap();
+    let io_row = details_with_io
+        .rows
+        .iter()
+        .find(|(k, _)| *k == "Disk I/O")
+        .expect("Disk I/O row present");
+    assert_eq!(io_row.1, "R 2.0MB / W 512.0KB");
 }

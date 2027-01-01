@@ -3,6 +3,7 @@
 //! symlink rejection, `PRAGMA secure_delete=ON`, and strict row retention.
 
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{FromRawFd, OwnedFd};
@@ -14,8 +15,21 @@ use crate::telemetry::{CpuMetrics, MemMetrics, NetMetrics};
 
 pub const DEFAULT_LOG_RETENTION_ROWS: usize = 100_000;
 pub const MAX_LOG_RETENTION_ROWS: usize = 10_000_000;
+pub const DEFAULT_HISTORY_RANGE_SECS: u64 = 3600;
+pub const MAX_HISTORY_RANGE_SECS: u64 = 7 * 24 * 3600;
+pub const DEFAULT_HISTORY_LIMIT: usize = 300;
+pub const MAX_HISTORY_LIMIT: usize = 2000;
 const PRIVATE_DB_MODE: libc::mode_t = 0o600;
 const PRIVATE_DIR_MODE: libc::mode_t = 0o700;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HistoryPoint {
+    pub timestamp: f64,
+    pub cpu_total: f64,
+    pub mem_used: f64,
+    pub net_down: f64,
+    pub net_up: f64,
+}
 
 pub fn absolutize(path: &Path) -> Result<PathBuf, String> {
     let joined = if path.is_absolute() {
@@ -321,6 +335,92 @@ impl DbLogger {
         tx.commit()
             .map_err(|e| format!("SQLite commit failed: {e}"))?;
         Ok(())
+    }
+
+    pub fn query_history(
+        &self,
+        range_secs: u64,
+        limit: usize,
+    ) -> Result<Vec<HistoryPoint>, String> {
+        let clamped_range = range_secs.clamp(1, MAX_HISTORY_RANGE_SECS);
+        let clamped_limit = limit.clamp(1, MAX_HISTORY_LIMIT);
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "DB lock poisoned".to_string())?;
+        let Some(ref conn) = guard.conn else {
+            return Err("SQLite database is closed".to_string());
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let cutoff = (now - clamped_range as f64).max(0.0);
+
+        let total_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM metrics WHERE timestamp >= ?1",
+                params![cutoff],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("SQLite count failed: {e}"))?;
+
+        let mut out = Vec::new();
+        if total_rows <= clamped_limit as i64 {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT timestamp, cpu_total, mem_used, net_down, net_up \
+                     FROM metrics \
+                     WHERE timestamp >= ?1 \
+                     ORDER BY timestamp ASC, rowid ASC \
+                     LIMIT ?2",
+                )
+                .map_err(|e| format!("SQLite query prepare failed: {e}"))?;
+            let rows = stmt
+                .query_map(params![cutoff, clamped_limit as i64], |row| {
+                    Ok(HistoryPoint {
+                        timestamp: row.get(0)?,
+                        cpu_total: row.get(1)?,
+                        mem_used: row.get(2)?,
+                        net_down: row.get(3)?,
+                        net_up: row.get(4)?,
+                    })
+                })
+                .map_err(|e| format!("SQLite query failed: {e}"))?;
+            for item in rows {
+                out.push(item.map_err(|e| format!("SQLite row decode failed: {e}"))?);
+            }
+        } else {
+            // Downsample across the full requested time window into bounded buckets so
+            // long ranges (1h/6h/24h) never silently truncate to only the most recent rows.
+            let bucket_secs = (clamped_range as f64 / clamped_limit as f64).max(1.0);
+            let mut stmt = conn
+                .prepare(
+                    "SELECT AVG(timestamp) AS ts, AVG(cpu_total), AVG(mem_used), \
+                            AVG(net_down), AVG(net_up) \
+                     FROM metrics \
+                     WHERE timestamp >= ?1 \
+                     GROUP BY CAST((timestamp - ?1) / ?2 AS INTEGER) \
+                     ORDER BY ts ASC \
+                     LIMIT ?3",
+                )
+                .map_err(|e| format!("SQLite bucket query prepare failed: {e}"))?;
+            let rows = stmt
+                .query_map(params![cutoff, bucket_secs, clamped_limit as i64], |row| {
+                    Ok(HistoryPoint {
+                        timestamp: row.get(0)?,
+                        cpu_total: row.get(1)?,
+                        mem_used: row.get(2)?,
+                        net_down: row.get(3)?,
+                        net_up: row.get(4)?,
+                    })
+                })
+                .map_err(|e| format!("SQLite bucket query failed: {e}"))?;
+            for item in rows {
+                out.push(item.map_err(|e| format!("SQLite row decode failed: {e}"))?);
+            }
+        }
+        Ok(out)
     }
 
     pub fn close(&self) {

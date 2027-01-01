@@ -1,5 +1,5 @@
 SHELL := /usr/bin/env bash
-.PHONY: all build release-bin test lint benchmark run daemon source-dist rpm-source rpm-binary rpm-check checksums release docker-build docker-run install
+.PHONY: all build release-bin musl-bin musl-tarball deb-binary test lint benchmark run daemon source-dist rpm-source rpm-binary rpm-check checksums release docker-build docker-run install
 
 CARGO ?= cargo
 DIST_DIR ?= dist
@@ -12,8 +12,10 @@ endif
 SOURCE_DATE_EPOCH ?= $(shell git -C "$(PROJECT_ROOT)" log -1 --format=%ct 2>/dev/null || printf '0')
 export SOURCE_DATE_EPOCH
 ARCH := $(shell uname -m)
+MUSL_TARGET ?= $(ARCH)-unknown-linux-musl
 RPM_RELEASE := 1.fc44
 SDIST_FILE := cooler-btop-$(VERSION).tar.gz
+MUSL_TARBALL := cooler-btop-$(VERSION)-$(MUSL_TARGET).tar.gz
 SRPM_FILE := cooler-btop-$(VERSION)-$(RPM_RELEASE).src.rpm
 RPM_FILE := cooler-btop-$(VERSION)-$(RPM_RELEASE).$(ARCH).rpm
 RELEASE_FILES := $(RPM_FILE) $(SRPM_FILE) $(SDIST_FILE) SHA256SUMS
@@ -28,6 +30,29 @@ build:
 
 release-bin:
 	$(CARGO) build --release --locked --bin cooler-btop
+
+musl-bin:
+	CC=$${CC:-musl-gcc} $(CARGO) build --release --locked --target "$(MUSL_TARGET)" --bin cooler-btop
+
+musl-tarball: musl-bin
+	@set -eu -o pipefail; \
+	mkdir -p -- "$${DIST_DIR}"; \
+	stage_dir=$$(mktemp -d); \
+	archive_tar=$$(mktemp); \
+	archive_gz=$$(mktemp); \
+	trap 'rm -rf -- "$$stage_dir"; rm -f -- "$$archive_tar" "$$archive_gz"' EXIT HUP INT TERM; \
+	root="$$stage_dir/cooler-btop-$(VERSION)-$(MUSL_TARGET)"; \
+	mkdir -p -- "$$root"; \
+	install -Dm 0755 "target/$(MUSL_TARGET)/release/cooler-btop" "$$root/cooler-btop"; \
+	install -Dm 0644 LICENSE README.md CHANGELOG.md packaging/cooler-btop.1 "$$root/"; \
+	tar --sort=name --owner=0 --group=0 --numeric-owner \
+		--mtime="@$$SOURCE_DATE_EPOCH" -C "$$stage_dir" \
+		-cf "$$archive_tar" "cooler-btop-$(VERSION)-$(MUSL_TARGET)"; \
+	gzip -n -c "$$archive_tar" > "$$archive_gz"; \
+	mv -- "$$archive_gz" "$${DIST_DIR}/$(MUSL_TARBALL)"
+
+deb-binary: release-bin
+	packaging/build-deb.sh "target/release/cooler-btop" "$${DIST_DIR}"
 
 test:
 	$(CARGO) test --locked

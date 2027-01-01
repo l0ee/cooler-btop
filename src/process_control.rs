@@ -35,7 +35,8 @@ pub fn read_process_identity(proc_path: &Path, pid: i32) -> Option<(u32, u64)> {
     Some((uid, start_time))
 }
 
-/// Allow PID signaling only when the supplied procfs root belongs to the current PID namespace.
+/// Allow PID signaling only when the supplied procfs root is a genuine `procfs` mount
+/// whose PID numbering matches the caller's current PID namespace.
 pub fn proc_root_is_current_namespace(proc_path: &Path) -> bool {
     let Ok(canon_arg) = fs::canonicalize(proc_path) else {
         return false;
@@ -46,13 +47,24 @@ pub fn proc_root_is_current_namespace(proc_path: &Path) -> bool {
     if canon_arg != canon_proc {
         return false;
     }
-    match (
-        fs::read_link(proc_path.join("self/ns/pid")),
-        fs::read_link("/proc/self/ns/pid"),
-    ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+    // Verify the mount is actually procfs (PROC_SUPER_MAGIC = 0x9fa0).
+    let Ok(c_path) = std::ffi::CString::new(canon_arg.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    #[allow(clippy::unnecessary_cast)]
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut sfs) } != 0
+        || (sfs.f_type as u64) != (libc::PROC_SUPER_MAGIC as u64)
+    {
+        return false;
     }
+    // Verify procfs PID numbering matches our PID namespace: in an ancestor-mounted
+    // /proc, `/proc/self` resolves to the ancestor PID rather than `getpid()`.
+    let my_pid = std::process::id().to_string();
+    matches!(
+        fs::read_link(proc_path.join("self")),
+        Ok(target) if target.to_str() == Some(my_pid.as_str())
+    )
 }
 
 /// Send `SIGTERM` to `pid` using Linux `pidfd_open` + `pidfd_send_signal` after
@@ -230,6 +242,14 @@ pub fn load_process_details(
         Some(inodes) => count_matching_sockets(proc_path, &inodes).to_string(),
         None => "Unavailable".to_string(),
     };
+    let disk_io_str = match read_process_io(&pid_dir.join("io")) {
+        Some((read_bytes, write_bytes)) => format!(
+            "R {} / W {}",
+            format_bytes(read_bytes as f64),
+            format_bytes(write_bytes as f64)
+        ),
+        None => "Unavailable".to_string(),
+    };
 
     if let (Some(uid), Some(start)) = (expected_uid, expected_start_time) {
         if read_process_identity(proc_path, pid) != Some((uid, start)) {
@@ -248,6 +268,7 @@ pub fn load_process_details(
             ("Status", state),
             ("Created", created),
             ("Memory", mem_str),
+            ("Disk I/O", disk_io_str),
             ("Threads", threads),
             ("Open FDs", open_fds_str),
             ("Connections", conns_str),
@@ -318,4 +339,27 @@ fn count_matching_sockets(proc_path: &Path, inodes: &HashSet<String>) -> usize {
         }
     }
     count
+}
+
+/// Parse `/proc/<pid>/io` `read_bytes` and `write_bytes` counters.
+/// Returns `None` when the file is unreadable (e.g. `EACCES` on another user's process) or malformed.
+pub fn read_process_io(io_path: &Path) -> Option<(u64, u64)> {
+    let content = fs::read_to_string(io_path).ok()?;
+    parse_proc_io(&content)
+}
+
+pub fn parse_proc_io(content: &str) -> Option<(u64, u64)> {
+    let mut read_bytes: Option<u64> = None;
+    let mut write_bytes: Option<u64> = None;
+    for line in content.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            if key == "read_bytes" {
+                read_bytes = v.trim().parse::<u64>().ok();
+            } else if key == "write_bytes" {
+                write_bytes = v.trim().parse::<u64>().ok();
+            }
+        }
+    }
+    Some((read_bytes?, write_bytes?))
 }

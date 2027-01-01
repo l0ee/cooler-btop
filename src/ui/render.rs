@@ -1,4 +1,4 @@
-//! High-craft Ratatui rendering for the Cooler btop Obsidian Telemetry interface.
+//! High-craft Ratatui rendering for the Cooler btop multi-theme Telemetry interface.
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -11,16 +11,16 @@ use std::collections::HashSet;
 
 use super::format::{
     display_opt_f64, display_opt_u64, display_opt_usize, format_bytes, format_local_hms,
-    make_gauge_spans, make_stacked_mem_spans, spark_char, thermal_color, truncate_ellipsis, AMBER,
-    BG, CURSOR_BG, CYAN, EDGE, MINT, MUTED, ODD_ROW_BG, PANEL, ROSE, SURFACE, TEXT, VIOLET,
+    make_gauge_spans, make_stacked_mem_spans, spark_char, truncate_ellipsis, ThemePalette,
 };
 use super::{AppState, ModalState, PanelFocus};
 use crate::braille::make_braille_graph;
 
 pub fn render_app(frame: &mut Frame, app: &AppState) {
+    let p = app.palette();
     let area = frame.area();
     frame.render_widget(
-        Block::default().style(Style::default().bg(BG).fg(TEXT)),
+        Block::default().style(Style::default().bg(p.bg).fg(p.text)),
         area,
     );
 
@@ -46,32 +46,32 @@ pub fn render_app(frame: &mut Frame, app: &AppState) {
         .split(area);
 
     let mut idx = 0;
-    render_masthead(frame, chunks[idx], app);
+    render_masthead(frame, chunks[idx], app, &p);
     idx += 1;
-    render_context(frame, chunks[idx], app);
+    render_context(frame, chunks[idx], app, &p);
     idx += 1;
     if has_notice {
-        render_notice(frame, chunks[idx], app);
+        render_notice(frame, chunks[idx], app, &p);
         idx += 1;
     }
     let dash_area = chunks[idx];
     idx += 1;
-    render_dashboard(frame, dash_area, app);
+    render_dashboard(frame, dash_area, app, &p);
     if has_filter {
-        render_filter_bar(frame, chunks[idx], app);
+        render_filter_bar(frame, chunks[idx], app, &p);
         idx += 1;
     }
-    render_footer(frame, chunks[idx]);
+    render_footer(frame, chunks[idx], &p);
 
     match &app.modal {
         ModalState::None => {}
-        ModalState::Help { scroll } => render_help_modal(frame, area, *scroll),
+        ModalState::Help { scroll } => render_help_modal(frame, area, *scroll, &p),
         ModalState::ProcDetails {
             pid,
             result,
             scroll,
         } => {
-            render_details_modal(frame, area, *pid, result, *scroll);
+            render_details_modal(frame, area, *pid, result, *scroll, &p);
         }
         ModalState::Terminate {
             pid,
@@ -79,12 +79,12 @@ pub fn render_app(frame: &mut Frame, app: &AppState) {
             confirm_selected,
             ..
         } => {
-            render_terminate_modal(frame, area, *pid, name, *confirm_selected);
+            render_terminate_modal(frame, area, *pid, name, *confirm_selected, &p);
         }
     }
 }
 
-fn render_masthead(frame: &mut Frame, area: Rect, app: &AppState) {
+fn render_masthead(frame: &mut Frame, area: Rect, app: &AppState, p: &ThemePalette) {
     let (host, kernel, uptime) = match app.snapshot {
         Some(ref s) => (
             s.sys.hostname.as_str(),
@@ -95,25 +95,25 @@ fn render_masthead(frame: &mut Frame, area: Rect, app: &AppState) {
     };
 
     let (dot_color, badge_text) = if app.replay_index.is_some() {
-        (VIOLET, "REPLAY")
+        (p.violet, "REPLAY")
     } else if app.recording {
-        (ROSE, "REC")
+        (p.rose, "REC")
     } else if app.paused {
-        (AMBER, "PAUSED")
+        (p.amber, "PAUSED")
     } else if !app.sample_error.is_empty() {
-        (ROSE, "RETRY")
+        (p.rose, "RETRY")
     } else if app.last_sample_time.is_some() {
-        (MINT, "LIVE")
+        (p.mint, "LIVE")
     } else {
-        (MUTED, "INIT")
+        (p.muted, "INIT")
     };
 
     let mut left_spans = vec![
         Span::styled(
             " COOLER BTOP ",
             Style::default()
-                .bg(CYAN)
-                .fg(BG)
+                .bg(p.cyan)
+                .fg(p.bg)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
@@ -124,31 +124,31 @@ fn render_masthead(frame: &mut Frame, area: Rect, app: &AppState) {
         ),
         Span::styled(
             format!("  {host}"),
-            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
         ),
     ];
 
     if !kernel.is_empty() && area.width >= 90 {
         left_spans.push(Span::styled(
             format!("  {kernel}  up {uptime}"),
-            Style::default().fg(MUTED),
+            Style::default().fg(p.muted),
         ));
     }
 
     let mut right_spans: Vec<Span> = Vec::new();
     if let Some(ref snap) = app.snapshot {
         if area.width >= 100 {
-            right_spans.push(Span::styled("CPU ", Style::default().fg(MUTED)));
+            right_spans.push(Span::styled("CPU ", Style::default().fg(p.muted)));
             right_spans.push(Span::styled(
                 format!("{:4.1}%  ", snap.cpu.total),
                 Style::default()
-                    .fg(thermal_color(snap.cpu.total))
+                    .fg(p.thermal_color(snap.cpu.total))
                     .add_modifier(Modifier::BOLD),
             ));
-            right_spans.push(Span::styled("RAM ", Style::default().fg(MUTED)));
+            right_spans.push(Span::styled("RAM ", Style::default().fg(p.muted)));
             right_spans.push(Span::styled(
                 format!("{:4.1}%  ", snap.mem.mem.percent),
-                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                Style::default().fg(p.cyan).add_modifier(Modifier::BOLD),
             ));
         }
     }
@@ -158,7 +158,7 @@ fn render_masthead(frame: &mut Frame, area: Rect, app: &AppState) {
         } else {
             "(=-.-=) "
         };
-        right_spans.push(Span::styled(pet, Style::default().fg(MINT)));
+        right_spans.push(Span::styled(pet, Style::default().fg(p.mint)));
     }
 
     let left_len: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
@@ -168,12 +168,12 @@ fn render_masthead(frame: &mut Frame, area: Rect, app: &AppState) {
     left_spans.extend(right_spans);
 
     frame.render_widget(
-        Paragraph::new(Line::from(left_spans)).style(Style::default().bg(PANEL).fg(TEXT)),
+        Paragraph::new(Line::from(left_spans)).style(Style::default().bg(p.panel).fg(p.text)),
         area,
     );
 }
 
-fn render_context(frame: &mut Frame, area: Rect, app: &AppState) {
+fn render_context(frame: &mut Frame, area: Rect, app: &AppState, p: &ThemePalette) {
     let sort = if app.sort_key == "memory_percent" {
         "MEM"
     } else {
@@ -213,89 +213,95 @@ fn render_context(frame: &mut Frame, area: Rect, app: &AppState) {
     };
 
     let mut spans = vec![
-        Span::styled(format!(" {cadence}"), Style::default().fg(CYAN)),
-        Span::styled("  │  ", Style::default().fg(EDGE)),
-        Span::styled(format!("sort {sort}"), Style::default().fg(TEXT)),
-        Span::styled(format!("  {mode}"), Style::default().fg(MUTED)),
-        Span::styled("  │  ", Style::default().fg(EDGE)),
-        Span::styled(format!("{count}/{total} tasks"), Style::default().fg(MUTED)),
-        Span::styled("  │  filter ", Style::default().fg(MUTED)),
+        Span::styled(format!(" {cadence}"), Style::default().fg(p.cyan)),
+        Span::styled("  │  ", Style::default().fg(p.edge)),
+        Span::styled(format!("sort {sort}"), Style::default().fg(p.text)),
+        Span::styled(format!("  {mode}"), Style::default().fg(p.muted)),
+        Span::styled("  │  ", Style::default().fg(p.edge)),
+        Span::styled(
+            format!("{count}/{total} tasks"),
+            Style::default().fg(p.muted),
+        ),
+        Span::styled("  │  filter ", Style::default().fg(p.muted)),
         Span::styled(
             filter_display,
             Style::default().fg(if app.proc_filter.is_empty() {
-                MUTED
+                p.muted
             } else {
-                MINT
+                p.mint
             }),
         ),
+        Span::styled("  │  ", Style::default().fg(p.edge)),
+        Span::styled(app.theme.display_name(), Style::default().fg(p.violet)),
     ];
 
-    if area.width >= 110 {
+    if area.width >= 115 {
         let sampled = app
             .last_sample_time
             .map(format_local_hms)
             .unwrap_or_else(|| "--:--:--".to_string());
-        spans.push(Span::styled("  │  ", Style::default().fg(EDGE)));
+        spans.push(Span::styled("  │  ", Style::default().fg(p.edge)));
         spans.push(Span::styled(
             format!("updated {sampled}"),
-            Style::default().fg(MUTED),
+            Style::default().fg(p.muted),
         ));
     }
 
     frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(BG).fg(MUTED)),
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(p.bg).fg(p.muted)),
         area,
     );
 }
 
-fn render_notice(frame: &mut Frame, area: Rect, app: &AppState) {
+fn render_notice(frame: &mut Frame, area: Rect, app: &AppState, p: &ThemePalette) {
     if let Some((ref msg, is_err, _)) = app.notice {
-        let color = if is_err { ROSE } else { AMBER };
+        let color = if is_err { p.rose } else { p.amber };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(
                     if is_err { " ! " } else { " ▸ " },
                     Style::default().fg(color).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(msg.as_str(), Style::default().fg(TEXT)),
+                Span::styled(msg.as_str(), Style::default().fg(p.text)),
             ]))
-            .style(Style::default().bg(PANEL)),
+            .style(Style::default().bg(p.panel)),
             area,
         );
     }
 }
 
-fn render_filter_bar(frame: &mut Frame, area: Rect, app: &AppState) {
+fn render_filter_bar(frame: &mut Frame, area: Rect, app: &AppState, p: &ThemePalette) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(CYAN))
+        .border_style(Style::default().fg(p.cyan))
         .title(Span::styled(
             " Filter processes (Enter apply, Esc clear) ",
-            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            Style::default().fg(p.cyan).add_modifier(Modifier::BOLD),
         ))
-        .style(Style::default().bg(PANEL).fg(TEXT));
+        .style(Style::default().bg(p.panel).fg(p.text));
     let text = if app.proc_filter.is_empty() {
         Line::from(Span::styled(
             "Type process name, command, user, or PID…",
-            Style::default().fg(MUTED),
+            Style::default().fg(p.muted),
         ))
     } else {
         Line::from(vec![
-            Span::styled(&app.proc_filter, Style::default().fg(TEXT)),
-            Span::styled("▌", Style::default().fg(MINT)),
+            Span::styled(&app.proc_filter, Style::default().fg(p.text)),
+            Span::styled("▌", Style::default().fg(p.mint)),
         ])
     };
     frame.render_widget(Paragraph::new(text).block(block), area);
 }
 
-fn render_footer(frame: &mut Frame, area: Rect) {
+fn render_footer(frame: &mut Frame, area: Rect, p: &ThemePalette) {
     let items = [
         ("p", "Pause"),
         ("r", "Rec"),
         ("e", "Replay"),
         ("f", "Filter"),
         ("t", "Tree"),
+        ("T", "Theme"),
         ("c", "CPU"),
         ("m", "Mem"),
         ("k", "Term"),
@@ -309,22 +315,22 @@ fn render_footer(frame: &mut Frame, area: Rect) {
         spans.push(Span::styled(
             format!(" {k} "),
             Style::default()
-                .bg(EDGE)
-                .fg(CYAN)
+                .bg(p.edge)
+                .fg(p.cyan)
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(
             format!(" {label}  "),
-            Style::default().fg(MUTED),
+            Style::default().fg(p.muted),
         ));
     }
     frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(PANEL).fg(MUTED)),
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(p.panel).fg(p.muted)),
         area,
     );
 }
 
-fn render_dashboard(frame: &mut Frame, area: Rect, app: &AppState) {
+fn render_dashboard(frame: &mut Frame, area: Rect, app: &AppState, p: &ThemePalette) {
     if area.width >= 110 {
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -340,10 +346,10 @@ fn render_dashboard(frame: &mut Frame, area: Rect, app: &AppState) {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
             .split(rows[0]);
-        render_cpu_panel(frame, top[0], app);
-        render_mem_panel(frame, top[1], app);
+        render_cpu_panel(frame, top[0], app, p);
+        render_mem_panel(frame, top[1], app, p);
 
-        render_proc_panel(frame, rows[1], app);
+        render_proc_panel(frame, rows[1], app, p);
 
         let diag_rows = Layout::default()
             .direction(Direction::Vertical)
@@ -362,11 +368,11 @@ fn render_dashboard(frame: &mut Frame, area: Rect, app: &AppState) {
             .constraints([Constraint::Ratio(1, 3), Constraint::Ratio(2, 3)])
             .split(diag_rows[1]);
 
-        render_sysinfo_panel(frame, diag_top[0], app);
-        render_net_panel(frame, diag_top[1], app);
-        render_disk_panel(frame, diag_top[2], app);
-        render_gpu_panel(frame, diag_bot[0], app);
-        render_conns_panel(frame, diag_bot[1], app);
+        render_sysinfo_panel(frame, diag_top[0], app, p);
+        render_net_panel(frame, diag_top[1], app, p);
+        render_disk_panel(frame, diag_top[2], app, p);
+        render_gpu_panel(frame, diag_bot[0], app, p);
+        render_conns_panel(frame, diag_bot[1], app, p);
     } else if area.width >= 70 {
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -382,17 +388,17 @@ fn render_dashboard(frame: &mut Frame, area: Rect, app: &AppState) {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
             .split(rows[0]);
-        render_cpu_panel(frame, top[0], app);
-        render_mem_panel(frame, top[1], app);
+        render_cpu_panel(frame, top[0], app, p);
+        render_mem_panel(frame, top[1], app, p);
 
-        render_proc_panel(frame, rows[1], app);
+        render_proc_panel(frame, rows[1], app, p);
 
         let mid = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(rows[2]);
-        render_sysinfo_panel(frame, mid[0], app);
-        render_net_panel(frame, mid[1], app);
+        render_sysinfo_panel(frame, mid[0], app, p);
+        render_net_panel(frame, mid[1], app, p);
 
         let bot = Layout::default()
             .direction(Direction::Horizontal)
@@ -402,9 +408,9 @@ fn render_dashboard(frame: &mut Frame, area: Rect, app: &AppState) {
                 Constraint::Ratio(1, 3),
             ])
             .split(rows[3]);
-        render_disk_panel(frame, bot[0], app);
-        render_gpu_panel(frame, bot[1], app);
-        render_conns_panel(frame, bot[2], app);
+        render_disk_panel(frame, bot[0], app, p);
+        render_gpu_panel(frame, bot[1], app, p);
+        render_conns_panel(frame, bot[2], app, p);
     } else {
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -415,27 +421,27 @@ fn render_dashboard(frame: &mut Frame, area: Rect, app: &AppState) {
                 Constraint::Min(6),
             ])
             .split(area);
-        render_cpu_panel(frame, rows[0], app);
-        render_mem_panel(frame, rows[1], app);
-        render_proc_panel(frame, rows[2], app);
+        render_cpu_panel(frame, rows[0], app, p);
+        render_mem_panel(frame, rows[1], app, p);
+        render_proc_panel(frame, rows[2], app, p);
         match app.focus {
-            PanelFocus::Net => render_net_panel(frame, rows[3], app),
-            PanelFocus::Disk => render_disk_panel(frame, rows[3], app),
-            PanelFocus::Gpu => render_gpu_panel(frame, rows[3], app),
-            PanelFocus::Conns => render_conns_panel(frame, rows[3], app),
-            _ => render_sysinfo_panel(frame, rows[3], app),
+            PanelFocus::Net => render_net_panel(frame, rows[3], app, p),
+            PanelFocus::Disk => render_disk_panel(frame, rows[3], app, p),
+            PanelFocus::Gpu => render_gpu_panel(frame, rows[3], app, p),
+            PanelFocus::Conns => render_conns_panel(frame, rows[3], app, p),
+            _ => render_sysinfo_panel(frame, rows[3], app, p),
         }
     }
 }
 
-fn panel_block<'a>(title: String, focused: bool, accent: Color) -> Block<'a> {
-    let border_color = if focused { CYAN } else { EDGE };
+fn panel_block<'a>(title: String, focused: bool, accent: Color, p: &ThemePalette) -> Block<'a> {
+    let border_color = if focused { p.cyan } else { p.edge };
     let title_span = if focused {
         Span::styled(
             format!(" {title} "),
             Style::default()
-                .bg(CYAN)
-                .fg(BG)
+                .bg(p.cyan)
+                .fg(p.bg)
                 .add_modifier(Modifier::BOLD),
         )
     } else {
@@ -449,18 +455,18 @@ fn panel_block<'a>(title: String, focused: bool, accent: Color) -> Block<'a> {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
         .title(title_span)
-        .style(Style::default().bg(SURFACE).fg(TEXT))
+        .style(Style::default().bg(p.surface).fg(p.text))
 }
 
-fn render_cpu_panel(frame: &mut Frame, area: Rect, app: &AppState) {
+fn render_cpu_panel(frame: &mut Frame, area: Rect, app: &AppState, p: &ThemePalette) {
     let focused = app.focus == PanelFocus::Cpu;
-    let block = panel_block("◆ CPU".to_string(), focused, AMBER);
+    let block = panel_block("◆ CPU".to_string(), focused, p.amber, p);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let Some(ref snap) = app.snapshot else {
         frame.render_widget(
-            Paragraph::new("Waiting for CPU telemetry…").style(Style::default().fg(MUTED)),
+            Paragraph::new("Waiting for CPU telemetry…").style(Style::default().fg(p.muted)),
             inner,
         );
         return;
@@ -468,7 +474,7 @@ fn render_cpu_panel(frame: &mut Frame, area: Rect, app: &AppState) {
 
     let cpu = &snap.cpu;
     let width = inner.width.max(1) as usize;
-    let cpu_color = thermal_color(cpu.total);
+    let cpu_color = p.thermal_color(cpu.total);
 
     let mut header_spans = vec![
         Span::styled(
@@ -481,34 +487,40 @@ fn render_cpu_panel(frame: &mut Frame, area: Rect, app: &AppState) {
                 cpu.freq / 1000.0,
                 cpu.per_core.len()
             ),
-            Style::default().fg(MUTED),
+            Style::default().fg(p.muted),
         ),
     ];
+    if let Some(quota) = cpu.cgroup_cpu_quota {
+        header_spans.push(Span::styled(
+            format!("  (cgroup {quota:.2}c)"),
+            Style::default().fg(p.violet),
+        ));
+    }
     if snap.sys.cpu_temp > 0.0 {
         header_spans.push(Span::styled(
             format!("  {:.1}°C", snap.sys.cpu_temp),
             Style::default().fg(if snap.sys.cpu_temp >= 80.0 {
-                ROSE
+                p.rose
             } else if snap.sys.cpu_temp >= 65.0 {
-                AMBER
+                p.amber
             } else {
-                MINT
+                p.mint
             }),
         ));
     }
 
     let mut lines: Vec<Line> = vec![Line::from(header_spans)];
 
-    // 3-row thermal-banded Braille oscilloscope (top=coral, mid=amber, bottom=emerald)
+    // 3-row thermal-banded Braille oscilloscope
     let hist_slice: Vec<f64> = app.cpu_history.iter().copied().collect();
     let graph_rows = if inner.height >= 9 { 3 } else { 2 };
     let graph = make_braille_graph(&hist_slice, width, graph_rows);
     for (row_idx, gline) in graph.lines().enumerate() {
         let band_color = match (graph_rows, row_idx) {
-            (3, 0) => ROSE,
-            (3, 1) => AMBER,
-            (2, 0) => AMBER,
-            _ => MINT,
+            (3, 0) => p.rose,
+            (3, 1) => p.amber,
+            (2, 0) => p.amber,
+            _ => p.mint,
         };
         lines.push(Line::from(Span::styled(
             gline.to_string(),
@@ -527,10 +539,10 @@ fn render_cpu_panel(frame: &mut Frame, area: Rect, app: &AppState) {
             row_spans.push(Span::raw(" "));
         }
         let cid = cpu.core_ids.get(i).copied().unwrap_or(i);
-        let c_color = thermal_color(load);
+        let c_color = p.thermal_color(load);
         row_spans.push(Span::styled(
             format!("{cid:02} "),
-            Style::default().fg(MUTED),
+            Style::default().fg(p.muted),
         ));
         row_spans.push(Span::styled(
             format!("{} ", spark_char(load)),
@@ -538,7 +550,7 @@ fn render_cpu_panel(frame: &mut Frame, area: Rect, app: &AppState) {
         ));
         row_spans.push(Span::styled(
             format!("{load:5.1}%"),
-            Style::default().fg(if load >= 50.0 { c_color } else { TEXT }),
+            Style::default().fg(if load >= 50.0 { c_color } else { p.text }),
         ));
     }
     if !row_spans.is_empty() {
@@ -549,15 +561,15 @@ fn render_cpu_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
 }
 
-fn render_mem_panel(frame: &mut Frame, area: Rect, app: &AppState) {
+fn render_mem_panel(frame: &mut Frame, area: Rect, app: &AppState, p: &ThemePalette) {
     let focused = app.focus == PanelFocus::Mem;
-    let block = panel_block("◈ MEMORY".to_string(), focused, CYAN);
+    let block = panel_block("◈ MEMORY".to_string(), focused, p.cyan, p);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let Some(ref snap) = app.snapshot else {
         frame.render_widget(
-            Paragraph::new("Waiting for memory telemetry…").style(Style::default().fg(MUTED)),
+            Paragraph::new("Waiting for memory telemetry…").style(Style::default().fg(p.muted)),
             inner,
         );
         return;
@@ -568,47 +580,52 @@ fn render_mem_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     let bar_w = (inner.width as usize).max(4);
     let cache_buf = mem.buffers.saturating_add(mem.cached);
 
+    let mut ram_header = vec![
+        Span::styled(
+            format!("RAM  {:4.1}%", mem.percent),
+            Style::default()
+                .fg(p.thermal_color(mem.percent))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "  {} / {}",
+                format_bytes(mem.used as f64),
+                format_bytes(mem.total as f64)
+            ),
+            Style::default().fg(p.text),
+        ),
+    ];
+    if mem.cgroup_limit.is_some() {
+        ram_header.push(Span::styled("  (cgroup)", Style::default().fg(p.violet)));
+    }
+
     let mut lines = vec![
-        Line::from(vec![
-            Span::styled(
-                format!("RAM  {:4.1}%", mem.percent),
-                Style::default()
-                    .fg(thermal_color(mem.percent))
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(
-                    "  {} / {}",
-                    format_bytes(mem.used as f64),
-                    format_bytes(mem.total as f64)
-                ),
-                Style::default().fg(TEXT),
-            ),
-        ]),
+        Line::from(ram_header),
         Line::from(make_stacked_mem_spans(
-            mem.used, cache_buf, mem.total, bar_w,
+            mem.used, cache_buf, mem.total, bar_w, p,
         )),
         Line::from(vec![
-            Span::styled("■ ", Style::default().fg(CYAN)),
+            Span::styled("■ ", Style::default().fg(p.cyan)),
             Span::styled(
                 format!("Used {}  ", format_bytes(mem.used as f64)),
-                Style::default().fg(MUTED),
+                Style::default().fg(p.muted),
             ),
-            Span::styled("▓ ", Style::default().fg(VIOLET)),
+            Span::styled("▓ ", Style::default().fg(p.violet)),
             Span::styled(
                 format!("Buf/Cache {}  ", format_bytes(cache_buf as f64)),
-                Style::default().fg(MUTED),
+                Style::default().fg(p.muted),
             ),
             Span::styled(
                 format!("Avail {}", format_bytes(mem.available as f64)),
-                Style::default().fg(MINT),
+                Style::default().fg(p.mint),
             ),
         ]),
         Line::raw(""),
         Line::from(vec![
             Span::styled(
                 format!("SWAP {:4.1}%", swap.percent),
-                Style::default().fg(VIOLET).add_modifier(Modifier::BOLD),
+                Style::default().fg(p.violet).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(
@@ -616,22 +633,22 @@ fn render_mem_panel(frame: &mut Frame, area: Rect, app: &AppState) {
                     format_bytes(swap.used as f64),
                     format_bytes(swap.total as f64)
                 ),
-                Style::default().fg(TEXT),
+                Style::default().fg(p.text),
             ),
         ]),
-        Line::from(make_gauge_spans(swap.percent, bar_w, VIOLET)),
+        Line::from(make_gauge_spans(swap.percent, bar_w, p.violet, p.track)),
     ];
 
     if let Some(z) = snap.disk.zram.first() {
         lines.push(Line::from(vec![
-            Span::styled(format!("{}  ", z.name), Style::default().fg(MINT)),
+            Span::styled(format!("{}  ", z.name), Style::default().fg(p.mint)),
             Span::styled(
                 format!(
                     "{} RAM / {} orig",
                     format_bytes(z.memory_bytes as f64),
                     format_bytes(z.original_bytes as f64)
                 ),
-                Style::default().fg(MUTED),
+                Style::default().fg(p.muted),
             ),
         ]));
     }
@@ -640,7 +657,7 @@ fn render_mem_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
 }
 
-fn render_proc_panel(frame: &mut Frame, area: Rect, app: &AppState) {
+fn render_proc_panel(frame: &mut Frame, area: Rect, app: &AppState, p: &ThemePalette) {
     let focused = app.focus == PanelFocus::Proc;
     let sort = if app.sort_key == "memory_percent" {
         "MEM"
@@ -658,7 +675,7 @@ fn render_proc_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     let total = app.snapshot.as_ref().map(|s| s.procs.len()).unwrap_or(0);
     let title = format!("▤ PROCESSES  {count}/{total}  {sort}↓  {mode}");
 
-    let block = panel_block(title, focused, MINT);
+    let block = panel_block(title, focused, p.mint, p);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -670,7 +687,10 @@ fn render_proc_panel(frame: &mut Frame, area: Rect, app: &AppState) {
         } else {
             "No processes in this sample."
         };
-        frame.render_widget(Paragraph::new(msg).style(Style::default().fg(MUTED)), inner);
+        frame.render_widget(
+            Paragraph::new(msg).style(Style::default().fg(p.muted)),
+            inner,
+        );
         return;
     }
 
@@ -678,8 +698,8 @@ fn render_proc_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     let header = Row::new(vec!["", "PID", "USER", "CPU%", "MEM%", "COMMAND"])
         .style(
             Style::default()
-                .bg(PANEL)
-                .fg(MUTED)
+                .bg(p.panel)
+                .fg(p.muted)
                 .add_modifier(Modifier::BOLD),
         )
         .height(1);
@@ -688,48 +708,55 @@ fn render_proc_panel(frame: &mut Frame, area: Rect, app: &AppState) {
         .displayed_procs
         .iter()
         .enumerate()
-        .map(|(i, p)| {
+        .map(|(i, proc_item)| {
             let selected = i == app.proc_selected_row;
-            let tree_prefix = p.tree_prefix.as_deref().unwrap_or("");
-            let bare_name = p.name.strip_prefix(tree_prefix).unwrap_or(&p.name);
-            let display = if !p.cmdline.is_empty() && p.cmdline != bare_name {
-                format!("{}  {}", p.name, p.cmdline)
+            let tree_prefix = proc_item.tree_prefix.as_deref().unwrap_or("");
+            let bare_name = proc_item
+                .name
+                .strip_prefix(tree_prefix)
+                .unwrap_or(&proc_item.name);
+            let display = if !proc_item.cmdline.is_empty() && proc_item.cmdline != bare_name {
+                format!("{}  {}", proc_item.name, proc_item.cmdline)
             } else {
-                p.name.clone()
+                proc_item.name.clone()
             };
             let single_line: String = display.split_whitespace().collect::<Vec<_>>().join(" ");
             let cmd = truncate_ellipsis(&single_line, cmd_width);
-            let user = truncate_ellipsis(&p.username, 10);
-            let bg = if i % 2 == 1 { ODD_ROW_BG } else { SURFACE };
+            let user = truncate_ellipsis(&proc_item.username, 10);
+            let bg = if i % 2 == 1 { p.odd_row_bg } else { p.surface };
 
-            let cpu_col = thermal_color(p.cpu_percent);
-            let mem_col = if p.memory_percent >= 15.0 {
-                AMBER
+            let cpu_col = p.thermal_color(proc_item.cpu_percent);
+            let mem_col = if proc_item.memory_percent >= 15.0 {
+                p.amber
             } else {
-                CYAN
+                p.cyan
             };
 
             Row::new(vec![
                 Cell::from(Span::styled(
                     if selected { "▸" } else { " " },
-                    Style::default().fg(CYAN),
+                    Style::default().fg(p.cyan),
                 )),
                 Cell::from(Span::styled(
-                    format!("{:>6}", p.pid),
-                    Style::default().fg(MUTED),
+                    format!("{:>6}", proc_item.pid),
+                    Style::default().fg(p.muted),
                 )),
                 Cell::from(user),
                 Cell::from(Span::styled(
-                    format!("{} {:5.1}", spark_char(p.cpu_percent), p.cpu_percent),
+                    format!(
+                        "{} {:5.1}",
+                        spark_char(proc_item.cpu_percent),
+                        proc_item.cpu_percent
+                    ),
                     Style::default().fg(cpu_col),
                 )),
                 Cell::from(Span::styled(
-                    format!("{:5.1}", p.memory_percent),
+                    format!("{:5.1}", proc_item.memory_percent),
                     Style::default().fg(mem_col),
                 )),
                 Cell::from(cmd),
             ])
-            .style(Style::default().bg(bg).fg(TEXT))
+            .style(Style::default().bg(bg).fg(p.text))
         })
         .collect();
 
@@ -744,8 +771,8 @@ fn render_proc_panel(frame: &mut Frame, area: Rect, app: &AppState) {
 
     let table = Table::new(rows, widths).header(header).row_highlight_style(
         Style::default()
-            .bg(CURSOR_BG)
-            .fg(TEXT)
+            .bg(p.cursor_bg)
+            .fg(p.text)
             .add_modifier(Modifier::BOLD),
     );
 
@@ -753,15 +780,15 @@ fn render_proc_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     frame.render_stateful_widget(table, inner, &mut state);
 }
 
-fn render_sysinfo_panel(frame: &mut Frame, area: Rect, app: &AppState) {
+fn render_sysinfo_panel(frame: &mut Frame, area: Rect, app: &AppState, p: &ThemePalette) {
     let focused = app.focus == PanelFocus::Sys;
-    let block = panel_block("⬡ SYSTEM".to_string(), focused, MUTED);
+    let block = panel_block("⬡ SYSTEM".to_string(), focused, p.muted, p);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let Some(ref snap) = app.snapshot else {
         frame.render_widget(
-            Paragraph::new("Waiting for system telemetry…").style(Style::default().fg(MUTED)),
+            Paragraph::new("Waiting for system telemetry…").style(Style::default().fg(p.muted)),
             inner,
         );
         return;
@@ -787,21 +814,21 @@ fn render_sysinfo_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     };
 
     let items: Vec<(&str, String, Color)> = vec![
-        ("Host", sys.hostname.clone(), TEXT),
+        ("Host", sys.hostname.clone(), p.text),
         (
             "OS",
             specs.os.clone().unwrap_or_else(|| "N/A".to_string()),
-            TEXT,
+            p.text,
         ),
-        ("Kernel", sys.kernel.clone(), MUTED),
-        ("Model", hardware, TEXT),
+        ("Kernel", sys.kernel.clone(), p.muted),
+        ("Model", hardware, p.text),
         (
             "CPU",
             specs.cpu_model.clone().unwrap_or_else(|| "N/A".to_string()),
-            TEXT,
+            p.text,
         ),
-        ("Cores", cores, MUTED),
-        ("Uptime", sys.uptime.clone(), MINT),
+        ("Cores", cores, p.muted),
+        ("Uptime", sys.uptime.clone(), p.mint),
         (
             "Load",
             if sys.load_avg.is_empty() {
@@ -809,23 +836,31 @@ fn render_sysinfo_panel(frame: &mut Frame, area: Rect, app: &AppState) {
             } else {
                 sys.load_avg.clone()
             },
-            CYAN,
+            p.cyan,
         ),
-        ("Tasks", format!("{} running", sys.procs_running), TEXT),
+        ("Tasks", format!("{} running", sys.procs_running), p.text),
         (
             "Temp",
             cpu_temp,
-            if sys.cpu_temp >= 80.0 { ROSE } else { AMBER },
+            if sys.cpu_temp >= 80.0 {
+                p.rose
+            } else {
+                p.amber
+            },
         ),
-        ("Battery", sys.battery.clone(), MINT),
-        ("FDs", format!("{} / {}", sys.open_fds, sys.max_fds), MUTED),
+        ("Battery", sys.battery.clone(), p.mint),
+        (
+            "FDs",
+            format!("{} / {}", sys.open_fds, sys.max_fds),
+            p.muted,
+        ),
     ];
 
     let mut lines: Vec<Line> = items
         .into_iter()
         .map(|(k, v, col)| {
             Line::from(vec![
-                Span::styled(format!("{k:<9}"), Style::default().fg(MUTED)),
+                Span::styled(format!("{k:<9}"), Style::default().fg(p.muted)),
                 Span::styled(v, Style::default().fg(col)),
             ])
         })
@@ -841,14 +876,17 @@ fn render_sysinfo_panel(frame: &mut Frame, area: Rect, app: &AppState) {
             display_opt_f64(Some(sensor.value), &format!(" {}", sensor.unit))
         };
         lines.push(Line::from(vec![
-            Span::styled(format!("{:<9} ", sensor.label), Style::default().fg(MUTED)),
-            Span::styled(val, Style::default().fg(AMBER)),
+            Span::styled(
+                format!("{:<9} ", sensor.label),
+                Style::default().fg(p.muted),
+            ),
+            Span::styled(val, Style::default().fg(p.amber)),
         ]));
     }
 
     if let Some(bat) = sys.battery_info.first() {
         lines.push(Line::from(vec![
-            Span::styled("Power    ", Style::default().fg(MUTED)),
+            Span::styled("Power    ", Style::default().fg(p.muted)),
             Span::styled(
                 format!(
                     "{}  ({}/{} Wh)",
@@ -856,7 +894,7 @@ fn render_sysinfo_panel(frame: &mut Frame, area: Rect, app: &AppState) {
                     display_opt_f64(bat.energy_now_wh, ""),
                     display_opt_f64(bat.energy_full_wh, "")
                 ),
-                Style::default().fg(TEXT),
+                Style::default().fg(p.text),
             ),
         ]));
     }
@@ -865,15 +903,15 @@ fn render_sysinfo_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
 }
 
-fn render_net_panel(frame: &mut Frame, area: Rect, app: &AppState) {
+fn render_net_panel(frame: &mut Frame, area: Rect, app: &AppState, p: &ThemePalette) {
     let focused = app.focus == PanelFocus::Net;
-    let block = panel_block("⇅ NETWORK".to_string(), focused, CYAN);
+    let block = panel_block("⇅ NETWORK".to_string(), focused, p.cyan, p);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let Some(ref snap) = app.snapshot else {
         frame.render_widget(
-            Paragraph::new("Waiting for network telemetry…").style(Style::default().fg(MUTED)),
+            Paragraph::new("Waiting for network telemetry…").style(Style::default().fg(p.muted)),
             inner,
         );
         return;
@@ -891,9 +929,9 @@ fn render_net_panel(frame: &mut Frame, area: Rect, app: &AppState) {
             net.down,
             net.total_down,
             &app.net_down_history,
-            CYAN,
+            p.cyan,
         ),
-        ("▲", "TX", net.up, net.total_up, &app.net_up_history, MINT),
+        ("▲", "TX", net.up, net.total_up, &app.net_up_history, p.mint),
     ] {
         lines.push(Line::from(vec![
             Span::styled(
@@ -902,7 +940,7 @@ fn render_net_panel(frame: &mut Frame, area: Rect, app: &AppState) {
             ),
             Span::styled(
                 format!("  total {}", format_bytes(total as f64)),
-                Style::default().fg(MUTED),
+                Style::default().fg(p.muted),
             ),
         ]));
         let pts: Vec<f64> = hist.iter().map(|&v| (v / max_speed) * 100.0).collect();
@@ -917,14 +955,14 @@ fn render_net_panel(frame: &mut Frame, area: Rect, app: &AppState) {
 
     lines.push(Line::from(Span::styled(
         format!("scale {}/s", format_bytes(max_speed)),
-        Style::default().fg(MUTED),
+        Style::default().fg(p.muted),
     )));
 
     for iface in &net.interfaces {
         let (dot, state, color) = match iface.is_up {
-            Some(true) => ("●", "UP", MINT),
-            Some(false) => ("○", "DOWN", MUTED),
-            None => ("○", "N/A", MUTED),
+            Some(true) => ("●", "UP", p.mint),
+            Some(false) => ("○", "DOWN", p.muted),
+            None => ("○", "N/A", p.muted),
         };
         lines.push(Line::from(vec![
             Span::styled(
@@ -937,7 +975,7 @@ fn render_net_panel(frame: &mut Frame, area: Rect, app: &AppState) {
                     display_opt_u64(iface.speed_mbps, " Mbps"),
                     display_opt_u64(iface.mtu, "")
                 ),
-                Style::default().fg(MUTED),
+                Style::default().fg(p.muted),
             ),
         ]));
     }
@@ -946,15 +984,15 @@ fn render_net_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
 }
 
-fn render_disk_panel(frame: &mut Frame, area: Rect, app: &AppState) {
+fn render_disk_panel(frame: &mut Frame, area: Rect, app: &AppState, p: &ThemePalette) {
     let focused = app.focus == PanelFocus::Disk;
-    let block = panel_block("⛁ STORAGE".to_string(), focused, MINT);
+    let block = panel_block("⛁ STORAGE".to_string(), focused, p.mint, p);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let Some(ref snap) = app.snapshot else {
         frame.render_widget(
-            Paragraph::new("Waiting for storage telemetry…").style(Style::default().fg(MUTED)),
+            Paragraph::new("Waiting for storage telemetry…").style(Style::default().fg(p.muted)),
             inner,
         );
         return;
@@ -962,24 +1000,24 @@ fn render_disk_panel(frame: &mut Frame, area: Rect, app: &AppState) {
 
     let disk = &snap.disk;
     let mut lines: Vec<Line> = vec![Line::from(vec![
-        Span::styled("R ", Style::default().fg(MUTED)),
+        Span::styled("R ", Style::default().fg(p.muted)),
         Span::styled(
             format!("{}/s", format_bytes(disk.io.read_bytes)),
-            Style::default().fg(MINT).add_modifier(Modifier::BOLD),
+            Style::default().fg(p.mint).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("   W ", Style::default().fg(MUTED)),
+        Span::styled("   W ", Style::default().fg(p.muted)),
         Span::styled(
             format!("{}/s", format_bytes(disk.io.write_bytes)),
-            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            Style::default().fg(p.amber).add_modifier(Modifier::BOLD),
         ),
     ])];
 
     for dev in &disk.devices {
         lines.push(Line::from(vec![
-            Span::styled(format!("{} ", dev.name), Style::default().fg(CYAN)),
+            Span::styled(format!("{} ", dev.name), Style::default().fg(p.cyan)),
             Span::styled(
                 dev.model.as_deref().unwrap_or(&dev.device_type).to_string(),
-                Style::default().fg(TEXT),
+                Style::default().fg(p.text),
             ),
             Span::styled(
                 format!(
@@ -988,7 +1026,7 @@ fn render_disk_panel(frame: &mut Frame, area: Rect, app: &AppState) {
                         .map(|c| format_bytes(c as f64))
                         .unwrap_or_else(|| "N/A".to_string())
                 ),
-                Style::default().fg(MUTED),
+                Style::default().fg(p.muted),
             ),
         ]));
     }
@@ -996,22 +1034,25 @@ fn render_disk_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     if disk.partitions.is_empty() {
         lines.push(Line::from(Span::styled(
             "No mounted partitions",
-            Style::default().fg(MUTED),
+            Style::default().fg(p.muted),
         )));
     } else {
         let bar_w = (inner.width as usize).saturating_sub(26).clamp(4, 12);
-        for p in &disk.partitions {
-            let m = truncate_ellipsis(&p.mount, 11);
-            let col = thermal_color(p.percent);
-            let mut spans = vec![Span::styled(format!("{m:<11} "), Style::default().fg(TEXT))];
-            spans.extend(make_gauge_spans(p.percent, bar_w, col));
+        for part in &disk.partitions {
+            let m = truncate_ellipsis(&part.mount, 11);
+            let col = p.thermal_color(part.percent);
+            let mut spans = vec![Span::styled(
+                format!("{m:<11} "),
+                Style::default().fg(p.text),
+            )];
+            spans.extend(make_gauge_spans(part.percent, bar_w, col, p.track));
             spans.push(Span::styled(
                 format!(
                     " {:4.0}% {}",
-                    p.percent,
-                    format_bytes(p.free as f64).replace(".0", "")
+                    part.percent,
+                    format_bytes(part.free as f64).replace(".0", "")
                 ),
-                Style::default().fg(MUTED),
+                Style::default().fg(p.muted),
             ));
             lines.push(Line::from(spans));
         }
@@ -1021,15 +1062,15 @@ fn render_disk_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
 }
 
-fn render_gpu_panel(frame: &mut Frame, area: Rect, app: &AppState) {
+fn render_gpu_panel(frame: &mut Frame, area: Rect, app: &AppState, p: &ThemePalette) {
     let focused = app.focus == PanelFocus::Gpu;
-    let block = panel_block("▲ GPU".to_string(), focused, VIOLET);
+    let block = panel_block("▲ GPU".to_string(), focused, p.violet, p);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let Some(ref snap) = app.snapshot else {
         frame.render_widget(
-            Paragraph::new("Waiting for GPU telemetry…").style(Style::default().fg(MUTED)),
+            Paragraph::new("Waiting for GPU telemetry…").style(Style::default().fg(p.muted)),
             inner,
         );
         return;
@@ -1038,7 +1079,7 @@ fn render_gpu_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     if snap.gpu.is_empty() || snap.gpu.iter().all(|g| g.name == "No GPU") {
         frame.render_widget(
             Paragraph::new("No GPU telemetry available\nCPU and memory monitoring remain active.")
-                .style(Style::default().fg(MUTED)),
+                .style(Style::default().fg(p.muted)),
             inner,
         );
         return;
@@ -1052,20 +1093,20 @@ fn render_gpu_panel(frame: &mut Frame, area: Rect, app: &AppState) {
         }
         lines.push(Line::from(Span::styled(
             gpu.name.clone(),
-            Style::default().fg(VIOLET).add_modifier(Modifier::BOLD),
+            Style::default().fg(p.violet).add_modifier(Modifier::BOLD),
         )));
         if let Some(load) = gpu.load {
-            let col = thermal_color(load);
+            let col = p.thermal_color(load);
             let mut spans = vec![Span::styled(
                 format!("Load {:5.1}% ", load),
                 Style::default().fg(col),
             )];
-            spans.extend(make_gauge_spans(load, bar_w, col));
+            spans.extend(make_gauge_spans(load, bar_w, col, p.track));
             lines.push(Line::from(spans));
         } else {
             lines.push(Line::from(Span::styled(
                 "Load N/A",
-                Style::default().fg(MUTED),
+                Style::default().fg(p.muted),
             )));
         }
         if let Some(total) = gpu.mem_total.filter(|&t| t > 0.0) {
@@ -1076,13 +1117,13 @@ fn render_gpu_panel(frame: &mut Frame, area: Rect, app: &AppState) {
                     display_opt_f64(gpu.mem_used, ""),
                     display_opt_f64(Some(total), "")
                 ),
-                Style::default().fg(CYAN),
+                Style::default().fg(p.cyan),
             )));
         }
         lines.push(Line::from(vec![
             Span::styled(
                 format!("Temp {}", display_opt_f64(gpu.temperature, "°C")),
-                Style::default().fg(AMBER),
+                Style::default().fg(p.amber),
             ),
             Span::styled(
                 format!(
@@ -1090,7 +1131,7 @@ fn render_gpu_panel(frame: &mut Frame, area: Rect, app: &AppState) {
                     display_opt_f64(gpu.power_w, " W"),
                     display_opt_f64(gpu.fan_pct, "%")
                 ),
-                Style::default().fg(MUTED),
+                Style::default().fg(p.muted),
             ),
         ]));
         if gpu.clock_graphics_mhz.is_some() || gpu.clock_memory_mhz.is_some() {
@@ -1100,13 +1141,13 @@ fn render_gpu_panel(frame: &mut Frame, area: Rect, app: &AppState) {
                     display_opt_f64(gpu.clock_graphics_mhz, ""),
                     display_opt_f64(gpu.clock_memory_mhz, "")
                 ),
-                Style::default().fg(MUTED),
+                Style::default().fg(p.muted),
             )));
         }
         if gpu.status != "available" {
             lines.push(Line::from(Span::styled(
                 gpu.status.clone(),
-                Style::default().fg(MUTED),
+                Style::default().fg(p.muted),
             )));
         }
     }
@@ -1115,15 +1156,15 @@ fn render_gpu_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
 }
 
-fn render_conns_panel(frame: &mut Frame, area: Rect, app: &AppState) {
+fn render_conns_panel(frame: &mut Frame, area: Rect, app: &AppState, p: &ThemePalette) {
     let focused = app.focus == PanelFocus::Conns;
-    let block = panel_block("◎ LISTENING PORTS".to_string(), focused, MUTED);
+    let block = panel_block("◎ LISTENING PORTS".to_string(), focused, p.muted, p);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let Some(ref snap) = app.snapshot else {
         frame.render_widget(
-            Paragraph::new("Waiting for listening ports…").style(Style::default().fg(MUTED)),
+            Paragraph::new("Waiting for listening ports…").style(Style::default().fg(p.muted)),
             inner,
         );
         return;
@@ -1134,18 +1175,25 @@ fn render_conns_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     for conn in &snap.conns {
         if seen.insert((conn.proto.clone(), conn.port)) {
             let bg = if rows.len() % 2 == 1 {
-                ODD_ROW_BG
+                p.odd_row_bg
             } else {
-                SURFACE
+                p.surface
             };
             rows.push(
                 Row::new(vec![
-                    Cell::from(Span::styled(conn.proto.clone(), Style::default().fg(CYAN))),
+                    Cell::from(Span::styled(
+                        conn.proto.clone(),
+                        Style::default().fg(if conn.proto == "TCP6" {
+                            p.violet
+                        } else {
+                            p.cyan
+                        }),
+                    )),
                     Cell::from(Span::styled(
                         conn.port.to_string(),
-                        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                        Style::default().fg(p.text).add_modifier(Modifier::BOLD),
                     )),
-                    Cell::from(Span::styled("● LISTEN", Style::default().fg(MINT))),
+                    Cell::from(Span::styled("● LISTEN", Style::default().fg(p.mint))),
                 ])
                 .style(Style::default().bg(bg)),
             );
@@ -1154,7 +1202,7 @@ fn render_conns_panel(frame: &mut Frame, area: Rect, app: &AppState) {
 
     if rows.is_empty() {
         frame.render_widget(
-            Paragraph::new("No listening ports").style(Style::default().fg(MUTED)),
+            Paragraph::new("No listening ports").style(Style::default().fg(p.muted)),
             inner,
         );
         return;
@@ -1162,8 +1210,8 @@ fn render_conns_panel(frame: &mut Frame, area: Rect, app: &AppState) {
 
     let header = Row::new(vec!["PROTO", "PORT", "STATE"]).style(
         Style::default()
-            .bg(PANEL)
-            .fg(MUTED)
+            .bg(p.panel)
+            .fg(p.muted)
             .add_modifier(Modifier::BOLD),
     );
     let table = Table::new(
@@ -1186,21 +1234,21 @@ fn centered_rect(max_w: u16, max_h: u16, area: Rect) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-fn render_help_modal(frame: &mut Frame, area: Rect, scroll: u16) {
-    let rect = centered_rect(76, 24, area);
+fn render_help_modal(frame: &mut Frame, area: Rect, scroll: u16, p: &ThemePalette) {
+    let rect = centered_rect(76, 25, area);
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(CYAN))
+        .border_style(Style::default().fg(p.cyan))
         .title(Span::styled(
             " COOLER BTOP — CONTROLS ",
             Style::default()
-                .bg(CYAN)
-                .fg(BG)
+                .bg(p.cyan)
+                .fg(p.bg)
                 .add_modifier(Modifier::BOLD),
         ))
-        .style(Style::default().bg(PANEL).fg(TEXT));
+        .style(Style::default().bg(p.panel).fg(p.text));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
@@ -1217,7 +1265,11 @@ fn render_help_modal(frame: &mut Frame, area: Rect, scroll: u16) {
         ),
         ("c / m", "Sort by CPU or memory, highest first"),
         ("t", "Toggle flat list and cumulative process tree"),
-        ("Enter", "Inspect the selected process"),
+        (
+            "T",
+            "Cycle color theme (Obsidian / Catppuccin / Nord / Gruvbox)",
+        ),
+        ("Enter", "Inspect the selected process (including Disk I/O)"),
         (
             "k",
             "Request SIGTERM (defaults to Cancel; verified via pidfd)",
@@ -1234,24 +1286,24 @@ fn render_help_modal(frame: &mut Frame, area: Rect, scroll: u16) {
             Line::from(vec![
                 Span::styled(
                     format!("{k:<17}"),
-                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                    Style::default().fg(p.cyan).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(*d, Style::default().fg(TEXT)),
+                Span::styled(*d, Style::default().fg(p.text)),
             ])
         })
         .collect();
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled(
         "Tree order uses branch totals; rows display each PID's own usage.",
-        Style::default().fg(MUTED),
+        Style::default().fg(p.muted),
     )));
     lines.push(Line::from(Span::styled(
         "Live process inspection and termination are disabled during replay.",
-        Style::default().fg(MUTED),
+        Style::default().fg(p.muted),
     )));
     lines.push(Line::from(Span::styled(
         "Press Esc or h to close.",
-        Style::default().fg(MINT),
+        Style::default().fg(p.mint),
     )));
 
     frame.render_widget(
@@ -1268,21 +1320,22 @@ fn render_details_modal(
     pid: i32,
     result: &Result<crate::process_control::ProcessDetails, String>,
     scroll: u16,
+    p: &ThemePalette,
 ) {
-    let rect = centered_rect(76, 20, area);
+    let rect = centered_rect(76, 21, area);
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(CYAN))
+        .border_style(Style::default().fg(p.cyan))
         .title(Span::styled(
             format!(" PROCESS — PID {pid} "),
             Style::default()
-                .bg(CYAN)
-                .fg(BG)
+                .bg(p.cyan)
+                .fg(p.bg)
                 .add_modifier(Modifier::BOLD),
         ))
-        .style(Style::default().bg(PANEL).fg(TEXT));
+        .style(Style::default().bg(p.panel).fg(p.text));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
@@ -1292,20 +1345,20 @@ fn render_details_modal(
             .iter()
             .map(|(k, v)| {
                 Line::from(vec![
-                    Span::styled(format!("{k:<12}"), Style::default().fg(MUTED)),
-                    Span::styled(v.clone(), Style::default().fg(TEXT)),
+                    Span::styled(format!("{k:<12}"), Style::default().fg(p.muted)),
+                    Span::styled(v.clone(), Style::default().fg(p.text)),
                 ])
             })
             .collect(),
         Err(msg) => vec![Line::from(Span::styled(
             msg.clone(),
-            Style::default().fg(AMBER),
+            Style::default().fg(p.amber),
         ))],
     };
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled(
         "Press Esc or Enter to close.",
-        Style::default().fg(MINT),
+        Style::default().fg(p.mint),
     )));
     frame.render_widget(
         Paragraph::new(lines)
@@ -1321,57 +1374,58 @@ fn render_terminate_modal(
     pid: i32,
     name: &str,
     confirm_selected: bool,
+    p: &ThemePalette,
 ) {
     let rect = centered_rect(64, 11, area);
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ROSE))
+        .border_style(Style::default().fg(p.rose))
         .title(Span::styled(
             " TERMINATE PROCESS ",
             Style::default()
-                .bg(ROSE)
-                .fg(BG)
+                .bg(p.rose)
+                .fg(p.bg)
                 .add_modifier(Modifier::BOLD),
         ))
-        .style(Style::default().bg(PANEL).fg(TEXT));
+        .style(Style::default().bg(p.panel).fg(p.text));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
     let cancel_style = if !confirm_selected {
         Style::default()
-            .bg(CYAN)
-            .fg(BG)
+            .bg(p.cyan)
+            .fg(p.bg)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().bg(SURFACE).fg(MUTED)
+        Style::default().bg(p.surface).fg(p.muted)
     };
     let confirm_style = if confirm_selected {
         Style::default()
-            .bg(ROSE)
-            .fg(BG)
+            .bg(p.rose)
+            .fg(p.bg)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().bg(SURFACE).fg(ROSE)
+        Style::default().bg(p.surface).fg(p.rose)
     };
 
     let lines = vec![
         Line::from(vec![
             Span::styled(
                 format!("PID {pid}  "),
-                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                Style::default().fg(p.amber).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(name.to_string(), Style::default().fg(TEXT)),
+            Span::styled(name.to_string(), Style::default().fg(p.text)),
         ]),
         Line::raw(""),
         Line::from(Span::styled(
             "Send SIGTERM to this process? Unsaved work may be lost.",
-            Style::default().fg(MUTED),
+            Style::default().fg(p.muted),
         )),
         Line::from(Span::styled(
             "Escape cancels; Left/Right or Tab selects, Enter submits.",
-            Style::default().fg(MUTED),
+            Style::default().fg(p.muted),
         )),
         Line::raw(""),
         Line::from(vec![

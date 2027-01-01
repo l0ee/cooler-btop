@@ -1,6 +1,7 @@
 use clap::Parser;
 use std::path::PathBuf;
 
+use cooler_btop::config::{ThemeName, UserConfig};
 use cooler_btop::db::{DEFAULT_LOG_RETENTION_ROWS, MAX_LOG_RETENTION_ROWS};
 use cooler_btop::server::{resolve_auth_token, run_server_blocking, ServerConfig};
 use cooler_btop::status_client::query_daemon_metrics;
@@ -48,6 +49,11 @@ fn parse_log_retention(value: &str) -> Result<usize, String> {
     Ok(rows as usize)
 }
 
+fn parse_theme(value: &str) -> Result<ThemeName, String> {
+    ThemeName::parse(value)
+        .ok_or_else(|| "theme must be one of: obsidian, catppuccin, nord, gruvbox".to_string())
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "cooler-btop",
@@ -91,9 +97,13 @@ struct Cli {
     #[arg(long, alias = "mask-process-args")]
     privacy_mode: bool,
 
-    /// Update interval in seconds (0.1-3600; default: 1.0)
-    #[arg(long, value_parser = parse_interval, default_value = "1.0")]
-    interval: f64,
+    /// Update interval in seconds (0.1-3600; default: 1.0 or config.toml)
+    #[arg(long, value_parser = parse_interval)]
+    interval: Option<f64>,
+
+    /// Color theme for the TUI (obsidian, catppuccin, nord, gruvbox)
+    #[arg(long, value_parser = parse_theme)]
+    theme: Option<ThemeName>,
 
     /// Disable the animated ASCII pet in the TUI
     #[arg(long)]
@@ -137,7 +147,7 @@ fn main() {
         let config = ServerConfig {
             host: cli.host,
             port: cli.port,
-            interval: cli.interval,
+            interval: cli.interval.unwrap_or(1.0),
             auth_token: resolved_token,
             privacy_mode: cli.privacy_mode,
             db_path: cli.log_db,
@@ -148,7 +158,18 @@ fn main() {
         std::process::exit(code);
     }
 
-    let code = run_tui(cli.interval, !cli.no_pet, cli.desktop);
+    let (mut user_cfg, cfg_warn) = UserConfig::load_default();
+    if let Some(interval) = cli.interval {
+        user_cfg.refresh_interval = interval;
+    }
+    if let Some(theme) = cli.theme {
+        user_cfg.theme = theme;
+    }
+    if cli.no_pet {
+        user_cfg.show_pet = false;
+    }
+    let startup_notice = cfg_warn.map(|w| format!("Config ignored ({w}); using defaults."));
+    let code = run_tui(user_cfg, cli.desktop, startup_notice);
     std::process::exit(code);
 }
 

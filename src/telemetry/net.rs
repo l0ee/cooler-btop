@@ -1,7 +1,7 @@
-//! Direct Linux network telemetry (`/proc/net/dev`, `/sys/class/net`, `/proc/net/tcp`).
+//! Direct Linux network telemetry (`/proc/net/dev`, `/sys/class/net`, `/proc/net/tcp`, `/proc/net/tcp6`).
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use std::time::Instant;
 use super::disk::read_trimmed_text;
 use crate::redaction::{normalize_link_identity, public_interface_name};
 
-const MAX_CONNECTIONS: usize = 10;
+const MAX_CONNECTIONS: usize = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InterfaceMetrics {
@@ -200,16 +200,52 @@ impl NetReader {
     }
 
     pub fn sample_connections(&self) -> Vec<ConnectionInfo> {
-        let Ok(content) = fs::read_to_string(self.proc_path.join("net/tcp")) else {
-            return Vec::new();
-        };
-        parse_listening_tcp(&content)
+        let tcp4 = fs::read_to_string(self.proc_path.join("net/tcp"))
+            .map(|c| parse_listening_tcp_with_proto(&c, "TCP"))
+            .unwrap_or_default();
+        let tcp6 = fs::read_to_string(self.proc_path.join("net/tcp6"))
+            .map(|c| parse_listening_tcp_with_proto(&c, "TCP6"))
+            .unwrap_or_default();
+
+        // Interleave IPv4 and IPv6 listeners so a saturated IPv4 table cannot crowd out IPv6.
+        let mut conns = Vec::with_capacity(MAX_CONNECTIONS);
+        let mut i4 = tcp4.into_iter();
+        let mut i6 = tcp6.into_iter();
+        while conns.len() < MAX_CONNECTIONS {
+            let mut progressed = false;
+            if let Some(c4) = i4.next() {
+                conns.push(c4);
+                progressed = true;
+                if conns.len() >= MAX_CONNECTIONS {
+                    break;
+                }
+            }
+            if let Some(c6) = i6.next() {
+                conns.push(c6);
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
+        }
+        conns
     }
 }
 
 /// Parse IPv4 listening TCP rows independently so one malformed row is harmless.
 pub fn parse_listening_tcp(content: &str) -> Vec<ConnectionInfo> {
+    parse_listening_tcp_with_proto(content, "TCP")
+}
+
+/// Parse IPv6 listening TCP rows independently so one malformed row is harmless.
+pub fn parse_listening_tcp6(content: &str) -> Vec<ConnectionInfo> {
+    parse_listening_tcp_with_proto(content, "TCP6")
+}
+
+/// Parse listening TCP/TCP6 rows with per-line resilience and deduplication.
+pub fn parse_listening_tcp_with_proto(content: &str, proto: &str) -> Vec<ConnectionInfo> {
     let mut conns = Vec::with_capacity(MAX_CONNECTIONS);
+    let mut seen: HashSet<u16> = HashSet::new();
     for line in content.lines() {
         let mut parts = line.split_whitespace();
         let Some(first) = parts.next() else { continue };
@@ -226,15 +262,27 @@ pub fn parse_listening_tcp(content: &str) -> Vec<ConnectionInfo> {
         if !state.eq_ignore_ascii_case("0a") {
             continue;
         }
-        let Some((_, port_hex)) = local_addr.rsplit_once(':') else {
+        let Some((addr_hex, port_hex)) = local_addr.rsplit_once(':') else {
             continue;
         };
+        // Validate hex address length (8 hex chars for IPv4, 32 for IPv6) so malformed addresses are skipped.
+        let valid_addr_len = if proto == "TCP6" {
+            addr_hex.len() == 32
+        } else {
+            addr_hex.len() == 8
+        };
+        if !valid_addr_len || !addr_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
         let Ok(port) = u16::from_str_radix(port_hex, 16) else {
             continue;
         };
+        if !seen.insert(port) {
+            continue;
+        }
         conns.push(ConnectionInfo {
             port,
-            proto: "TCP".to_string(),
+            proto: proto.to_string(),
         });
         if conns.len() >= MAX_CONNECTIONS {
             break;

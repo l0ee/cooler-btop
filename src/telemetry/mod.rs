@@ -1,5 +1,6 @@
 //! Unified Linux telemetry collector combining direct `/proc` and `/sys` readers.
 
+pub mod cgroup;
 pub mod cpu;
 pub mod disk;
 pub mod gpu;
@@ -76,7 +77,7 @@ impl DataCollector {
     pub fn with_paths(paths: TelemetryPaths) -> Self {
         Self {
             cpu: CpuReader::new(paths.proc_path.clone(), paths.sys_path.clone()),
-            mem: MemReader::new(paths.proc_path.clone()),
+            mem: MemReader::new(paths.proc_path.clone(), paths.sys_path.clone()),
             disk: DiskReader::new(paths.proc_path.clone(), paths.sys_path.clone()),
             net: NetReader::new(paths.proc_path.clone(), paths.sys_path.clone()),
             gpu: GpuReader::new(paths.sys_path.clone()),

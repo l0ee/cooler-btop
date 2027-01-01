@@ -15,7 +15,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::db::{open_anchored_parent_dir, DbLogger, DEFAULT_LOG_RETENTION_ROWS};
+use crate::db::{
+    open_anchored_parent_dir, DbLogger, HistoryPoint, DEFAULT_HISTORY_LIMIT,
+    DEFAULT_HISTORY_RANGE_SECS, DEFAULT_LOG_RETENTION_ROWS, MAX_HISTORY_LIMIT,
+    MAX_HISTORY_RANGE_SECS,
+};
 use crate::redaction::redact_log_text;
 use crate::telemetry::DataCollector;
 
@@ -252,6 +256,7 @@ pub struct ServerConfig {
     pub max_connections: usize,
     pub stale_after: Option<f64>,
     pub heartbeat_interval: Duration,
+    pub header_timeout: Duration,
 }
 
 impl Default for ServerConfig {
@@ -268,6 +273,7 @@ impl Default for ServerConfig {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             stale_after: None,
             heartbeat_interval: HEARTBEAT_INTERVAL,
+            header_timeout: SOCKET_TIMEOUT,
         }
     }
 }
@@ -288,8 +294,10 @@ struct ServerContext {
     interval: f64,
     stale_after: Duration,
     heartbeat_interval: Duration,
+    header_timeout: Duration,
     max_stream_clients: usize,
     auth_token: Option<String>,
+    db_logger: Option<Arc<DbLogger>>,
 }
 
 impl ServerContext {
@@ -486,8 +494,10 @@ pub fn start_server(
         interval,
         stale_after: Duration::from_secs_f64(stale_after_secs),
         heartbeat_interval: config.heartbeat_interval,
+        header_timeout: config.header_timeout,
         max_stream_clients: config.max_stream_clients,
         auth_token,
+        db_logger: db_logger.clone(),
     });
     let stop_flag = Arc::new(AtomicBool::new(false));
 
@@ -689,12 +699,17 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
         return;
     };
     let mut reader = BufReader::new(stream);
-    let header_deadline = Instant::now() + SOCKET_TIMEOUT;
+    let header_deadline = Instant::now() + ctx.header_timeout;
     let mut total_header_bytes = 0usize;
 
-    // Read request line (bounded by size and total header deadline).
+    // Read request line (bounded by size and total absolute header deadline).
     let mut request_line = String::new();
-    match read_bounded_line(&mut reader, &mut request_line, MAX_REQUEST_LINE_BYTES) {
+    match read_bounded_line(
+        &mut reader,
+        &mut request_line,
+        MAX_REQUEST_LINE_BYTES,
+        header_deadline,
+    ) {
         Ok(0) => return,
         Ok(n) => total_header_bytes += n,
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
@@ -705,6 +720,23 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
                 "Request Header Fields Too Large",
                 "application/json",
                 b"{\"status\":\"error\",\"message\":\"Request line too long\"}",
+                &[("Cache-Control", "no-store")],
+            );
+            return;
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            write_response(
+                &mut writer,
+                "GET",
+                408,
+                "Request Timeout",
+                "application/json",
+                b"{\"status\":\"error\",\"message\":\"Request header timeout\"}",
                 &[("Cache-Control", "no-store")],
             );
             return;
@@ -743,22 +775,13 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
     let mut headers: HashMap<String, String> = HashMap::new();
     let mut saw_end_of_headers = false;
     for _ in 0..=MAX_HEADER_LINES {
-        let Some(remaining) = header_deadline.checked_duration_since(Instant::now()) else {
-            write_response(
-                &mut writer,
-                method,
-                408,
-                "Request Timeout",
-                "application/json",
-                b"{\"status\":\"error\",\"message\":\"Request header timeout\"}",
-                &[("Cache-Control", "no-store")],
-            );
-            return;
-        };
-        let _ = reader.get_ref().set_read_timeout(Some(remaining));
-
         let mut line = String::new();
-        match read_bounded_line(&mut reader, &mut line, MAX_REQUEST_LINE_BYTES) {
+        match read_bounded_line(
+            &mut reader,
+            &mut line,
+            MAX_REQUEST_LINE_BYTES,
+            header_deadline,
+        ) {
             Ok(0) => return,
             Ok(n) => {
                 total_header_bytes = total_header_bytes.saturating_add(n);
@@ -783,6 +806,23 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
                     "Request Header Fields Too Large",
                     "application/json",
                     b"{\"status\":\"error\",\"message\":\"Request header line too long\"}",
+                    &[("Cache-Control", "no-store")],
+                );
+                return;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                write_response(
+                    &mut writer,
+                    method,
+                    408,
+                    "Request Timeout",
+                    "application/json",
+                    b"{\"status\":\"error\",\"message\":\"Request header timeout\"}",
                     &[("Cache-Control", "no-store")],
                 );
                 return;
@@ -962,6 +1002,9 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
                 &[("Cache-Control", "no-store"), ("Vary", "Accept-Encoding")],
             );
         }
+        "/api/history" => {
+            handle_history_request(&mut writer, method, query, &headers, &ctx);
+        }
         "/api/metrics/stream" => {
             if method == "HEAD" {
                 let retry_after = ctx.retry_after_header();
@@ -982,6 +1025,156 @@ fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: Arc<ServerContext
             );
         }
     }
+}
+
+#[derive(serde::Serialize)]
+struct HistoryResponse {
+    range_secs: u64,
+    limit: usize,
+    points: Vec<HistoryPoint>,
+}
+
+fn parse_history_params(query: Option<&str>) -> Result<(u64, usize), &'static str> {
+    let mut range_secs = DEFAULT_HISTORY_RANGE_SECS;
+    let mut limit = DEFAULT_HISTORY_LIMIT;
+    let Some(q) = query else {
+        return Ok((range_secs, limit));
+    };
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        match k {
+            "range" | "since" => {
+                let parsed = v
+                    .parse::<u64>()
+                    .map_err(|_| "range must be a positive integer in seconds")?;
+                if parsed == 0 || parsed > MAX_HISTORY_RANGE_SECS {
+                    return Err("range must be between 1 and 604800 seconds");
+                }
+                range_secs = parsed;
+            }
+            "limit" => {
+                let parsed = v
+                    .parse::<usize>()
+                    .map_err(|_| "limit must be a positive integer")?;
+                if parsed == 0 || parsed > MAX_HISTORY_LIMIT {
+                    return Err("limit must be between 1 and 2000");
+                }
+                limit = parsed;
+            }
+            _ => {}
+        }
+    }
+    Ok((range_secs, limit))
+}
+
+fn handle_history_request(
+    writer: &mut TcpStream,
+    method: &str,
+    query: Option<&str>,
+    headers: &HashMap<String, String>,
+    ctx: &ServerContext,
+) {
+    let Some(ref db) = ctx.db_logger else {
+        write_response(
+            writer,
+            method,
+            404,
+            "Not Found",
+            "application/json",
+            b"{\"status\":\"error\",\"message\":\"Historical metrics logging is not enabled\"}",
+            &[("Cache-Control", "no-store")],
+        );
+        return;
+    };
+
+    let (range_secs, limit) = match parse_history_params(query) {
+        Ok(params) => params,
+        Err(msg) => {
+            let body = serde_json::json!({"status": "error", "message": msg}).to_string();
+            write_response(
+                writer,
+                method,
+                400,
+                "Bad Request",
+                "application/json",
+                body.as_bytes(),
+                &[("Cache-Control", "no-store")],
+            );
+            return;
+        }
+    };
+
+    let points = match db.query_history(range_secs, limit) {
+        Ok(pts) => pts,
+        Err(_) => {
+            write_response(
+                writer,
+                method,
+                503,
+                "Service Unavailable",
+                "application/json",
+                b"{\"status\":\"error\",\"message\":\"Historical metrics are unavailable\"}",
+                &[("Cache-Control", "no-store")],
+            );
+            return;
+        }
+    };
+
+    let Ok(payload) = serde_json::to_vec(&HistoryResponse {
+        range_secs,
+        limit,
+        points,
+    }) else {
+        write_response(
+            writer,
+            method,
+            500,
+            "Internal Server Error",
+            "application/json",
+            b"{\"status\":\"error\",\"message\":\"Failed to serialize history\"}",
+            &[("Cache-Control", "no-store")],
+        );
+        return;
+    };
+
+    let accept_enc = headers
+        .get("accept-encoding")
+        .map(String::as_str)
+        .unwrap_or("");
+    if accepts_gzip(accept_enc) {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        if encoder.write_all(&payload).is_ok() {
+            if let Ok(compressed) = encoder.finish() {
+                write_response(
+                    writer,
+                    method,
+                    200,
+                    "OK",
+                    "application/json",
+                    &compressed,
+                    &[
+                        ("Cache-Control", "no-store"),
+                        ("Vary", "Accept-Encoding"),
+                        ("Content-Encoding", "gzip"),
+                    ],
+                );
+                return;
+            }
+        }
+    }
+
+    write_response(
+        writer,
+        method,
+        200,
+        "OK",
+        "application/json",
+        &payload,
+        &[("Cache-Control", "no-store"), ("Vary", "Accept-Encoding")],
+    );
 }
 
 fn write_sse_headers(writer: &mut TcpStream, retry_after: &str) -> bool {
@@ -1190,10 +1383,24 @@ fn read_bounded_line(
     reader: &mut BufReader<TcpStream>,
     out: &mut String,
     limit: usize,
+    deadline: Instant,
 ) -> std::io::Result<usize> {
     let mut buf = Vec::new();
     let mut total = 0usize;
     loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "header deadline exceeded",
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "header deadline exceeded",
+            ));
+        }
+        let _ = reader.get_ref().set_read_timeout(Some(remaining));
         let available = reader.fill_buf()?;
         if available.is_empty() {
             break;
